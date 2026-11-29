@@ -93,11 +93,13 @@ public:
 
     // `counts` (per layer, n_expert routing counts from a profile; may be empty) decides which experts start
     // resident and how many slots each layer gets: slots go to the most used (layer, expert) pairs per byte, at
-    // least n_used per layer. Without counts every layer gets the same number of slots, filled in id order.
-    // At least `lendable_bytes` of the budget become lendable slots, the same number in every layer.
+    // least `step_experts` (the most distinct experts one step routes, at least n_used) per layer, beyond the budget
+    // if need be. Without counts every layer gets the same number of slots, filled in id order. At least
+    // `lendable_bytes` of the budget become lendable slots, the same number in every layer; lending keeps
+    // step_experts others.
     ExpertArena(MTL::Device* dev, uint64_t max_buffer, std::vector<LayerParts> layers, uint32_t n_expert,
                 uint32_t n_used, double budget_bytes, const std::vector<std::vector<uint64_t>>& counts = {},
-                double lendable_bytes = 0);
+                double lendable_bytes = 0, uint32_t step_experts = 0);
     ~ExpertArena();
     ExpertArena(const ExpertArena&) = delete;
     ExpertArena& operator=(const ExpertArena&) = delete;

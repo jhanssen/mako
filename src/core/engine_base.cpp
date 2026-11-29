@@ -212,7 +212,8 @@ void EngineBase::init_runtime(ArenaInit init)
     }
     t_phase = Clock::now();
     arena_ = std::make_unique<ExpertArena>(ctx_.device(), ctx_.info().max_buffer, std::move(init.parts), dims_.n_expert,
-                                           dims_.n_expert_used, arena_plan_.budget, counts, arena_plan_.lendable);
+                                           dims_.n_expert_used, arena_plan_.budget, counts, arena_plan_.lendable,
+                                           kMaxDecodeTokens * dims_.n_expert_used);
     load_.arena_ms = ms_since(t_phase);
     arena_->prefill();
 

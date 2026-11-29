@@ -141,7 +141,7 @@ double arena_budget(const MemInfo& m)
 
 ExpertArena::ExpertArena(MTL::Device* dev, uint64_t max_buffer, std::vector<LayerParts> layers, uint32_t n_expert,
                          uint32_t n_used, double budget_bytes, const std::vector<std::vector<uint64_t>>& counts,
-                         double lendable_bytes)
+                         double lendable_bytes, uint32_t step_experts)
     : layers_(std::move(layers)), regions_(layers_.size()), n_expert_(n_expert), dev_(dev),
       readers_(std::make_unique<gguf::ReadPool>(kReaders))
 {
@@ -179,11 +179,12 @@ ExpertArena::ExpertArena(MTL::Device* dev, uint64_t max_buffer, std::vector<Laye
         if (l < counts.size() && counts[l].size() == n_expert)
             std::ranges::stable_sort(order_[l], [&](int a, int b) { return counts[l][a] > counts[l][b]; });
     }
-    // Every MoE layer keeps n_used slots plus its share of the lendable ones.
+    // Every MoE layer keeps the slots one step can route plus its share of the lendable ones.
+    const uint32_t keep = std::min(n_expert, std::max(n_used, step_experts));
     const uint32_t want_lend = uint32_t(std::ceil(std::max(0.0, lendable_bytes) / double(per_slot)));
-    const uint32_t floor_slots = std::min(n_expert, n_used + want_lend);
+    const uint32_t floor_slots = std::min(n_expert, keep + want_lend);
     if (!profiled) {
-        const uint32_t s = uint32_t(std::min<uint64_t>(n_expert, budget / per_slot));
+        const uint32_t s = uint32_t(std::clamp<uint64_t>(budget / per_slot, keep, n_expert));
         for (size_t l = 0; l < nl; ++l)
             slots_[l] = slot_bytes[l] ? s : 0;
     } else {
@@ -218,17 +219,11 @@ ExpertArena::ExpertArena(MTL::Device* dev, uint64_t max_buffer, std::vector<Laye
             ++slots_[c.layer];
         }
     }
-    for (size_t l = 0; l < nl; ++l)
-        if (slot_bytes[l] && slots_[l] < n_used)
-            throw std::runtime_error(std::format("expert arena of {:.1f} GB holds {} slots in layer {}, fewer than the "
-                                                 "{} experts a token uses",
-                                                 budget_bytes / 1e9, slots_[l], l, n_used));
-
-    // The last `lend` slots of every MoE layer are lendable, as long as n_used others remain.
+    // The last `lend` slots of every MoE layer are lendable, as long as `keep` others remain.
     uint32_t lend = want_lend;
     for (size_t l = 0; l < nl; ++l)
         if (slot_bytes[l])
-            lend = std::min(lend, slots_[l] - n_used);
+            lend = std::min(lend, slots_[l] - keep);
 
     // Regions in order, each inside one chunk; a chunk is at most one Metal buffer.
     const uint64_t limit = max_buffer / kPage * kPage;
@@ -426,6 +421,23 @@ bool ExpertArena::ensure(uint32_t layer, std::span<const int> experts, int32_t* 
                     stats_.prefetch_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 }
         publish_prefetched();
+        // Too few slots besides those still read ahead: wait for those reads (their experts become resident).
+        const uint32_t usable = tails_[layer].bytes && !tails_[layer].mem ? regions_[layer][0].split : n_slots;
+        size_t need = 0, open = 0;
+        bool reading = false;
+        for (int e : experts)
+            need += table[e] < 0;
+        for (uint32_t s = 0; s < usable; ++s) {
+            reading |= loading_[layer][s] != 0;
+            open += !taken[s] && !loading_[layer][s] && (owner[s] < 0 || table[owner[s]] != int32_t(s) ||
+                                                         std::ranges::find(experts, owner[s]) == experts.end());
+        }
+        if (reading && open < need) {
+            const auto t0 = Clock::now();
+            pf_cv_.wait(lock, [&] { return std::ranges::none_of(loading_[layer], [](char c) { return c == 1; }); });
+            stats_.prefetch_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            publish_prefetched();
+        }
         for (uint32_t s = 0; s < n_slots; ++s) {
             if (loading_[layer][s])
                 taken[s] = 1;
