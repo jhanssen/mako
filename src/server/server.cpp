@@ -591,7 +591,9 @@ Server::Server(Models& models, const text::Tokenizer& tok, const chat::Template&
     h.Post("/v1/messages/count_tokens",
            [this](const httplib::Request& req, httplib::Response& res) { impl_->count_tokens(req, res); });
     const auto list_models = [this](const httplib::Request&, httplib::Response& res) {
-        res.set_content(models_body(impl_->opts.model_id), "application/json");
+        const auto& im = *impl_;
+        res.set_content(models_body(im.opts.model_id, im.max_context, im.opts.mmproj && im.opts.vision),
+                        "application/json");
     };
     // Lending the LLM's memory to another process on this machine (an image server): see Models.
     impl_->models.lender().install(h);

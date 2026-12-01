@@ -1,8 +1,8 @@
 // The server over HTTP with a scripted stand-in for the engine (the model file gives only the tokenizer and chat
 // template): streams carry SSE comments while a request waits for its turn or its prompt is read, and the log gets a
 // progress line while a long prompt is read; repetition loops close the reasoning or end the answer, and are left
-// alone in code blocks; /v1/status shows requests as they run and after, and the /status page needs no key while
-// /v1/status does.
+// alone in code blocks; /v1/status shows requests as they run and after, /v1/models the context length, and the
+// /status page needs no key while /v1/status does.
 //   server_http_test <model.gguf>
 #include "gguf/gguf.hpp"
 #include "server/server.hpp"
@@ -258,6 +258,12 @@ int main(int argc, char** argv)
     {
         const auto page = httplib::Client("127.0.0.1", opts.port).Get("/status");
         check(page && page->status == 200 && page->body.find("/v1/status") != std::string::npos, "the status page");
+    }
+    {
+        const auto models = httplib::Client("127.0.0.1", opts.port).Get("/v1/models");
+        check(models && models->body.find(R"("context_length":8192)") != std::string::npos &&
+                  models->body.find(R"("input_modalities":["text"])") != std::string::npos,
+              "/v1/models: the context length, text input only without a projector");
     }
 
     // Loops: a 60-times repeated sentence of ~15 tokens, ended by the guard after 256 + one time through.

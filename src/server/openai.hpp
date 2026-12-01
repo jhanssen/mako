@@ -201,6 +201,7 @@ std::string usage_chunk(const std::string& id, int64_t created, const std::strin
 std::string completion(const std::string& id, int64_t created, const std::string& model, const OutputParser& p,
                        const char* finish_reason, const gen::GenerateResult& r);
 std::string error_body(const std::string& message, const char* type = "invalid_request_error");
-std::string models_body(const std::string& model);
+// GET /v1/models: the one model, its context length and input kinds ("text", and "image" with a projector).
+std::string models_body(const std::string& model, uint32_t context_length, bool images);
 
 } // namespace mako::server

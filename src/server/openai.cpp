@@ -115,11 +115,16 @@ struct ErrorInner {
 struct ErrorBody {
     ErrorInner error;
 };
+struct ModelArchitecture {
+    std::vector<std::string> input_modalities;
+};
 struct ModelEntry {
     std::string id;
     std::string object = "model";
     int64_t created = 0;
     std::string owned_by = "mako";
+    uint32_t context_length = 0;
+    ModelArchitecture architecture;
 };
 struct ModelList {
     std::string object = "list";
@@ -1041,9 +1046,13 @@ std::unique_ptr<Protocol> openai_protocol(std::string id, int64_t created, std::
     return std::make_unique<OpenAIProtocol>(std::move(id), created, std::move(model), include_usage);
 }
 
-std::string models_body(const std::string& model)
+std::string models_body(const std::string& model, uint32_t context_length, bool images)
 {
-    return to_json(ModelList{.data = {{.id = model}}});
+    std::vector<std::string> in{"text"};
+    if (images)
+        in.emplace_back("image");
+    return to_json(
+        ModelList{.data = {{.id = model, .context_length = context_length, .architecture = {std::move(in)}}}});
 }
 
 } // namespace mako::server
