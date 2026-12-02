@@ -145,8 +145,10 @@ struct Engine::Drafter {
     int fd = -1;
     ~Drafter()
     {
-        if (fd >= 0)
+        if (fd >= 0) {
+            gguf::untrack_file(fd);
             ::close(fd);
+        }
     }
 };
 
@@ -1317,6 +1319,7 @@ void Engine::load_drafter(const std::string& dir)
     d->fd = ::open(bin.c_str(), O_RDONLY);
     if (d->fd < 0)
         throw std::runtime_error(std::format("cannot open {}", bin.string()));
+    gguf::track_file(d->fd, bin.string());
     auto entry = [&](const std::string& name) -> const Entry& {
         const auto it = t.find(name);
         if (it == t.end())

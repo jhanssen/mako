@@ -131,8 +131,11 @@ EngineBase::~EngineBase()
     }
     arena_.reset();
     for (auto& [path, fds] : expert_fds_) {
-        if (fds.cached != fds.bulk)
+        if (fds.cached != fds.bulk) {
+            gguf::untrack_file(fds.cached);
             ::close(fds.cached);
+        }
+        gguf::untrack_file(fds.bulk);
         ::close(fds.bulk);
     }
 }
@@ -440,7 +443,10 @@ ExpertArena::Part EngineBase::expert(const std::string& name, bool prefill)
         };
         it->second.bulk = open_shard();
         ::fcntl(it->second.bulk, F_NOCACHE, 1);
+        gguf::track_file(it->second.bulk, ref.file->path(), true);
         it->second.cached = page_cache_ ? open_shard() : it->second.bulk;
+        if (it->second.cached != it->second.bulk)
+            gguf::track_file(it->second.cached, ref.file->path());
     }
     ExpertArena::Part e;
     e.fd = it->second.cached;
