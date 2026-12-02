@@ -66,6 +66,7 @@ tools/mako-download.sh glm
 | `ds` | DeepSeek-V4.1-Flash-1017 (Maya-S) | 339 GB |
 | `ds-ista-xs` | DeepSeek-V4.1-Flash-1017 (ISTA IQ2_XS: ~34 tokens/s, as accurate as Maya-S) | 266 GB |
 | `ds-ista-xxs` | DeepSeek-V4.1-Flash-1017 (ISTA IQ2_XXS: about as fast, a little less accurate) | 249 GB |
+| `hy4f` | Hy4-flash (Maya-M IQ3_XXS: ~41 tokens/s) | 132 GB |
 
 Files go to `~/models/<set>`. The script downloads with the `hf` CLI when it's installed (and uses its saved login),
 otherwise with curl. It resumes interrupted downloads, checks every file's SHA-256 and, when done, prints the commands
@@ -73,6 +74,8 @@ to run the model. Options:
 
 - `--vision`: add the vision projector, for images as input
 - `--dspark`: add DeepSeek's drafter, for speculative decoding
+- `--dfly2`: add Hy4-flash's drafter, for speculative decoding
+- `--ablate`: add the model's refusal ablation file (`--ablate FILE`)
 - `--dir DIR`: download somewhere else
 - `--dry-run`: list the files and the space needed
 
