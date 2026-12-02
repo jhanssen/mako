@@ -76,6 +76,10 @@ struct CandArgs {
     uint32_t dim, heads, pos0, t0, ratio, block, kblocks, k;
     float w_scale;
 };
+struct IdxMmArgs {
+    uint32_t stride, pos0, t0, ratio, tokens, kblocks;
+    float w_scale;
+};
 struct TopkArgs {
     uint32_t stride, k, ids_stride, flags_stride, pos0, t0, ratio, block;
 };
@@ -329,7 +333,8 @@ uint64_t Engine::prefill_scratch(uint32_t chunk, uint32_t group) const
     const uint64_t cand = cfg_.candidate_top_k_blocks; // a token's candidate blocks
     const uint64_t per_group = 3 * hd + 3 * 24 + 4 * E + 5 * E + eg + k * E + 2 * cfg_.n_expert + 64 + top + cand;
     const uint64_t per_chunk = 3 * HD + 2 * cfg_.q_lora_rank + 6 * uint64_t(cfg_.head_dim) + 2 * uint64_t(cfg_.o_groups) *
-                               cfg_.o_lora_rank + uint64_t(cfg_.indexer_heads) * (cfg_.indexer_dim + 1) + 3 * nff + HD / 2;
+                               cfg_.o_lora_rank + uint64_t(cfg_.indexer_heads) * (cfg_.indexer_dim + 1) + 3 * nff + HD / 2 +
+                               uint64_t(cfg_.indexer_heads) * cfg_.indexer_dim * 65 / 128; // + ds_idx_q_prep's
     const uint64_t scores = uint64_t(kAttnGroup) * cfg_.n_head * (cfg_.sliding_window + top) +
                             (64ull << 20) / 4 + 64 * cand * cfg_.candidate_block_size; // the indexer's
     const uint64_t batch = std::min<uint64_t>(kBatchRows, uint64_t(group) * k) * (E / 2 + 2 * nff + nff / 2);
@@ -645,6 +650,34 @@ void Engine::attention(MTL::ComputeCommandEncoder*& enc, const Layer& L, uint32_
         round(enc, iq, 0, iq, 0, T * Hi * Di, kFp4Pow2);
         proj(enc, L.idx_proj, xn, 0, iw, 0, T);
         const uint32_t stride = (pos0 + T) / ratio;
+        // ds_idx_score_mm (the same scores through matmul2d) for 32 heads of 128 dims, past ~2k rows where it is
+        // the faster; its queries as scaled halves and exponents first.
+        const bool mm = Hi == 32 && Di == 128 && bs == 8 && stride >= 2048;
+        MTL::Buffer* iqh = mm ? scratch("ds_iqh", uint64_t(T) * Hi * Di * 2) : nullptr;
+        MTL::Buffer* iqe = mm ? scratch("ds_iqe", uint64_t(T) * Hi * Di / 32) : nullptr;
+        if (mm) {
+            enc->setComputePipelineState(pso("ds_idx_q_prep"));
+            enc->setBuffer(iq, 0, 0);
+            enc->setBuffer(iqh, 0, 1);
+            enc->setBuffer(iqe, 0, 2);
+            enc->dispatchThreads(MTL::Size(uint64_t(T) * Hi * Di, 1, 1), MTL::Size(256, 1, 1));
+            after(enc, "ds_idx_q_prep");
+        }
+        auto score_mm = [&](MTL::Buffer* out, uint32_t out_stride, uint32_t t0, uint32_t n, uint32_t kblocks,
+                            uint32_t entries) {
+            const IdxMmArgs ma{out_stride, pos0, t0, ratio, n, kblocks, 1.0f / std::sqrt(float(Di * Hi))};
+            enc->setComputePipelineState(pso("ds_idx_score_mm"));
+            enc->setBuffer(iqh, 0, 0);
+            enc->setBuffer(iqe, 0, 1);
+            enc->setBuffer(iw, 0, 2);
+            enc->setBuffer(ik_[L.owner].get(), 0, 3);
+            enc->setBuffer(out, 0, 4);
+            enc->setBuffer(cand_ids, uint64_t(g0 + t0) * kb * 4, 5);
+            enc->setBytes(&ma, sizeof(ma), 6);
+            for (int r = repeats("ds_idx_score_mm"); r > 0; --r)
+                enc->dispatchThreadgroups(MTL::Size((entries + 63) / 64, 1, 1), MTL::Size(128, 1, 1));
+            after(enc, "ds_idx_score_mm");
+        };
         const uint32_t S = std::clamp<uint32_t>(uint32_t((64ull << 20) / (uint64_t(stride) * 4)), 1, 64);
         MTL::Buffer* score = scratch("ds_score", uint64_t(S) * stride * 4);
         MTL::Buffer* blk = scratch("ds_blk", uint64_t(S) * blk_stride * 4);
@@ -655,15 +688,19 @@ void Engine::attention(MTL::ComputeCommandEncoder*& enc, const Layer& L, uint32_
             const uint32_t n = std::min(S, T - t0), m = kb * bs;
             MTL::Buffer* sc = scratch("ds_score_cand", uint64_t(S) * m * 4);
             const CandArgs ca{Di, Hi, pos0, t0, ratio, bs, kb, top, 1.0f / std::sqrt(float(Di * Hi))};
-            enc->setComputePipelineState(pso("ds_idx_score_cand"));
-            enc->setBuffer(iq, 0, 0);
-            enc->setBuffer(iw, 0, 1);
-            enc->setBuffer(ik_[L.owner].get(), 0, 2);
-            enc->setBuffer(sc, 0, 3);
-            enc->setBuffer(cand_ids, uint64_t(g0 + t0) * kb * 4, 4);
-            enc->setBytes(&ca, sizeof(ca), 5);
-            enc->dispatchThreads(MTL::Size(uint64_t(m) * 32, n, 1), MTL::Size(256, 1, 1));
-            after(enc, "ds_idx_score_cand");
+            if (mm) {
+                score_mm(sc, m, t0, n, kb, m);
+            } else {
+                enc->setComputePipelineState(pso("ds_idx_score_cand"));
+                enc->setBuffer(iq, 0, 0);
+                enc->setBuffer(iw, 0, 1);
+                enc->setBuffer(ik_[L.owner].get(), 0, 2);
+                enc->setBuffer(sc, 0, 3);
+                enc->setBuffer(cand_ids, uint64_t(g0 + t0) * kb * 4, 4);
+                enc->setBytes(&ca, sizeof(ca), 5);
+                enc->dispatchThreads(MTL::Size(uint64_t(m) * 32, n, 1), MTL::Size(256, 1, 1));
+                after(enc, "ds_idx_score_cand");
+            }
             const TopkArgs ta{m, top, top, 0, pos0, t0, 0, 1};
             enc->setComputePipelineState(pso("ds_topk"));
             enc->setBuffer(sc, 0, 0);
@@ -684,8 +721,11 @@ void Engine::attention(MTL::ComputeCommandEncoder*& enc, const Layer& L, uint32_
         for (uint32_t t0 = t_s; t0 < T && !restricted; t0 += S) {
             const uint32_t n = std::min(S, T - t0);
             const IdxArgs ia{Di, Hi, stride, pos0, t0, ratio, 1.0f / std::sqrt(float(Di * Hi))};
-            dispatch(enc, "ds_idx_score", {iq, iw, ik_[L.owner].get(), score}, &ia, sizeof(ia),
-                     MTL::Size(uint64_t(stride) * 32, n, 1), MTL::Size(256, 1, 1));
+            if (mm)
+                score_mm(score, stride, t0, n, 0, stride);
+            else
+                dispatch(enc, "ds_idx_score", {iq, iw, ik_[L.owner].get(), score}, &ia, sizeof(ia),
+                         MTL::Size(uint64_t(stride) * 32, n, 1), MTL::Size(256, 1, 1));
             // The candidate stage: the source layer keeps each token's best blocks of rows for the later index
             // sources (no restriction while there are at most kb blocks).
             const BlockArgs ba{stride, blk_stride, pos0, t0, ratio, bs, kb};

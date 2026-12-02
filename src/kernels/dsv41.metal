@@ -393,6 +393,136 @@ kernel void ds_idx_score(device const float* q [[buffer(0)]], device const float
         score[uint64_t(gid.y) * a.stride + i] = acc * a.w_scale;
 }
 
+struct IdxMmArgs {
+    uint stride;  // score row stride
+    uint pos0, t0, ratio;
+    uint tokens;  // tokens from t0 (each threadgroup scores its entries for all of them)
+    uint kblocks; // 0: the token's rows; else its candidate blocks of 8 rows (as ds_idx_score_cand)
+    float w_scale;
+};
+
+// 2^e as a float (e in -126 .. 127).
+static float pow2(int e)
+{
+    return as_type<float>(uint(127 + e) << 23);
+}
+
+// The exponent of a block's largest magnitude (0 for an all-zero block, at least -126).
+static int block_exp(float amax)
+{
+    return amax == 0.0f ? 0 : max(int((as_type<uint>(amax) >> 23) & 0xff) - 127, -126);
+}
+
+// For ds_idx_score_mm: each 32 values of the indexer's queries as half divided by the power of two of their largest
+// magnitude (exact for FP4 with a power-of-two scale per 32), and that exponent. Grid (values), 32 a block.
+kernel void ds_idx_q_prep(device const float* q [[buffer(0)]], device half* qh [[buffer(1)]],
+                          device char* qe [[buffer(2)]], uint gid [[thread_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]])
+{
+    const float v = q[gid];
+    const int e = block_exp(simd_max(fabs(v)));
+    qh[gid] = half(v * pow2(-e));
+    if (lane == 0)
+        qe[gid / 32] = char(e);
+}
+
+// ds_idx_score (or, kblocks > 0, ds_idx_score_cand) for 32 heads of 128 dims through matmul2d, bit for bit the same
+// scores: 64 entries a threadgroup of 4 simdgroups, for each of the dispatch's tokens (the keys staged once when
+// every token reads the same rows). q and k are FP4 with a power-of-two scale per 32 dims; staged as half divided by
+// the power of two of each 32's largest value (exact; the queries by ds_idx_q_prep), a block's products and their
+// sum in float are exact, and the sum times the two powers is the block's dot product. The four are added as
+// simd_sum adds them in ds_idx_score, (0 + 1) + (2 + 3), then the heads in order. Grid (entries / 64).
+kernel void ds_idx_score_mm(device const half* qh [[buffer(0)]], device const char* qe [[buffer(1)]],
+                            device const float* w [[buffer(2)]], device const float* keys [[buffer(3)]],
+                            device float* score [[buffer(4)]], device const int* cand [[buffer(5)]],
+                            constant IdxMmArgs& a [[buffer(6)]], uint tgx [[threadgroup_position_in_grid]],
+                            ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                            ushort lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half ka[64 * 128]; // the entries' keys, each 32 scaled
+    threadgroup char ek[64 * 4];   // their exponents
+    threadgroup float ds[64 * 32]; // a token's dot products [entry][head]
+    threadgroup uint rows[64];
+    const uint e0 = tgx * 64;
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tk(ka, dextents<int32_t, 2>(128, 64));
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> td(ds, dextents<int32_t, 2>(32, 64));
+    constexpr auto desc = matmul2d_descriptor(64, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    bool staged = false;
+    for (uint tt = 0; tt < a.tokens; ++tt) {
+        const uint t = a.t0 + tt, n = (a.pos0 + t + 1) / a.ratio;
+        const uint m = a.kblocks ? a.kblocks * 8 : n;
+        if (e0 >= m)
+            continue;
+        if (!staged || a.kblocks) { // (re)stage the keys: a simdgroup a row, a lane 4 dims
+            staged = true;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < 64) {
+                const uint e = e0 + tid, j = e / 8;
+                const uint r =
+                    (!a.kblocks || (n + 7) / 8 <= a.kblocks ? j : uint(cand[uint64_t(tt) * a.kblocks + j])) * 8 + e % 8;
+                rows[tid] = !a.kblocks || (e < m && r < n) ? r : ~0u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint last = (a.pos0 + a.t0 + a.tokens) / a.ratio; // rows any token sees
+            for (uint x = sg; x < 64; x += 4) {
+                const uint r = rows[x];
+                const float4 v = r < last ? reinterpret_cast<device const float4*>(keys + uint64_t(r) * 128)[lane]
+                                          : float4(0.0f);
+                float mx = max(max(fabs(v.x), fabs(v.y)), max(fabs(v.z), fabs(v.w)));
+                mx = max(mx, simd_shuffle_xor(mx, 1));
+                mx = max(mx, simd_shuffle_xor(mx, 2));
+                mx = max(mx, simd_shuffle_xor(mx, 4));
+                const int ex = block_exp(mx);
+                reinterpret_cast<threadgroup half4*>(ka + x * 128)[lane] = half4(v * pow2(-ex));
+                if (lane % 8 == 0)
+                    ek[x * 4 + lane / 8] = char(ex);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        tensor<device half, dextents<int32_t, 2>, tensor_inline> tq(const_cast<device half*>(qh) + uint64_t(t) * 32 * 128,
+                                                                    dextents<int32_t, 2>(128, 32));
+        auto c0 = op.template get_destination_cooperative_tensor<decltype(tk), decltype(tq), float>();
+        auto c1 = op.template get_destination_cooperative_tensor<decltype(tk), decltype(tq), float>();
+        auto c2 = op.template get_destination_cooperative_tensor<decltype(tk), decltype(tq), float>();
+        auto c3 = op.template get_destination_cooperative_tensor<decltype(tk), decltype(tq), float>();
+        auto k0 = tk.slice(0, 0), k1 = tk.slice(32, 0), k2 = tk.slice(64, 0), k3 = tk.slice(96, 0);
+        auto q0 = tq.slice(0, 0), q1 = tq.slice(32, 0), q2 = tq.slice(64, 0), q3 = tq.slice(96, 0);
+        op.run(k0, q0, c0);
+        op.run(k1, q1, c1);
+        op.run(k2, q2, c2);
+        op.run(k3, q3, c3);
+        device const char* qet = qe + uint64_t(t) * 32 * 4;
+#pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < c0.get_capacity(); ++i) {
+            if (!c0.is_valid_element(i))
+                continue;
+            const auto at = c0.get_multidimensional_index(i); // (head, entry)
+            const uint h = uint(at[0]), r = uint(at[1]);
+            const float b0 = c0[i] * pow2(ek[r * 4 + 0]) * pow2(qet[h * 4 + 0]);
+            const float b1 = c1[i] * pow2(ek[r * 4 + 1]) * pow2(qet[h * 4 + 1]);
+            const float b2 = c2[i] * pow2(ek[r * 4 + 2]) * pow2(qet[h * 4 + 2]);
+            const float b3 = c3[i] * pow2(ek[r * 4 + 3]) * pow2(qet[h * 4 + 3]);
+            {
+#pragma clang fp reassociate(off) contract(off)
+                c0[i] = (b0 + b1) + (b2 + b3);
+            }
+        }
+        c0.store(td);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 64 && e0 + tid < m) {
+            const uint e = e0 + tid;
+            const bool live = a.kblocks ? rows[tid] != ~0u : e < n;
+            device const float* wt = w + uint64_t(t) * 32;
+            float acc = 0.0f;
+            for (uint h = 0; h < 32; ++h)
+                acc += max(ds[tid * 32 + h], 0.0f) * wt[h];
+            score[uint64_t(tt) * a.stride + e] = live ? acc * a.w_scale : as_type<float>(0xff800000u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 struct CandArgs {
     uint dim, heads, pos0, t0, ratio;
     uint block, kblocks; // the candidate blocks: rows a block, blocks a token

@@ -21,6 +21,8 @@ target_link_libraries(template_cases_test PRIVATE mako_chat mako_gguf)
 
 add_executable(ds_topk_test ds_topk_test.cpp)
 target_link_libraries(ds_topk_test PRIVATE mako_dsv41)
+add_executable(ds_idx_score_test ds_idx_score_test.cpp)
+target_link_libraries(ds_idx_score_test PRIVATE mako_dsv41)
 
 add_executable(dsv41_test dsv41_test.cpp)
 target_link_libraries(dsv41_test PRIVATE mako_dsv41)
@@ -77,7 +79,8 @@ add_test(NAME gemv COMMAND gemv_test "${MAKO_MODEL}")
 add_test(NAME gemm COMMAND gemm_test "${MAKO_MODEL}")
 add_test(NAME gemm_synthetic COMMAND gemm_test --synthetic)
 add_test(NAME ds_topk COMMAND ds_topk_test)
-set_tests_properties(ds_topk PROPERTIES LABELS kernels)
+add_test(NAME ds_idx_score COMMAND ds_idx_score_test)
+set_tests_properties(ds_topk ds_idx_score PROPERTIES LABELS kernels)
 set_tests_properties(gemm_synthetic PROPERTIES LABELS kernels RESOURCE_LOCK gpu_model)
 # DeepSeek-V4.1's expert formats (IQ3_S down projections, IQ2_S gate) against the GEMV.
 add_test(NAME gemm_ds41 COMMAND gemm_test "${MAKO_DS41_MODEL}" blk.0.ffn_down_exps.weight blk.0.ffn_gate_exps.weight)
