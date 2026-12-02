@@ -393,6 +393,61 @@ kernel void ds_idx_score(device const float* q [[buffer(0)]], device const float
         score[uint64_t(gid.y) * a.stride + i] = acc * a.w_scale;
 }
 
+struct CandArgs {
+    uint dim, heads, pos0, t0, ratio;
+    uint block, kblocks; // the candidate blocks: rows a block, blocks a token
+    uint k;              // sel row stride (ds_cand_rows)
+    float w_scale;
+};
+
+// The token's entry j of its candidate rows: row cand[j / block] * block + j % block, the first kblocks blocks while
+// it has no more (then the candidate stage kept them all).
+static uint cand_row(uint j, uint n, device const int* cand, constant CandArgs& a)
+{
+    const uint b = (n + a.block - 1) / a.block <= a.kblocks ? j / a.block : uint(cand[j / a.block]);
+    return b * a.block + j % a.block;
+}
+
+// ds_idx_score over a token's candidate rows only (kblocks * block entries a token, -inf past its visible rows), the
+// later index sources' scores of the rows the candidate stage keeps. Grid (kblocks * block * 32, tokens).
+kernel void ds_idx_score_cand(device const float* q [[buffer(0)]], device const float* w [[buffer(1)]],
+                              device const float* keys [[buffer(2)]], device float* score [[buffer(3)]],
+                              device const int* cand [[buffer(4)]], constant CandArgs& a [[buffer(5)]],
+                              uint2 gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
+{
+#pragma METAL fp math_mode(relaxed) // INF / NaN are values here (the default fast math assumes none: MSL 1.6.3)
+    const uint m = a.kblocks * a.block, j = gid.x / 32, t = a.t0 + gid.y;
+    if (j >= m)
+        return;
+    const uint n = (a.pos0 + t + 1) / a.ratio, i = cand_row(j, n, cand + uint64_t(gid.y) * a.kblocks, a);
+    device float* out = score + uint64_t(gid.y) * m + j;
+    if (i >= n) {
+        if (lane == 0)
+            *out = -INFINITY;
+        return;
+    }
+    const float4 k = reinterpret_cast<device const float4*>(keys + uint64_t(i) * a.dim)[lane];
+    device const float* qt = q + uint64_t(t) * a.heads * a.dim;
+    device const float* wt = w + uint64_t(t) * a.heads;
+    float acc = 0.0f;
+    for (uint h = 0; h < a.heads; ++h) {
+        const float4 qh = reinterpret_cast<device const float4*>(qt + uint64_t(h) * a.dim)[lane];
+        const float d = simd_sum(dot(qh, k));
+        acc += max(d, 0.0f) * wt[h];
+    }
+    if (lane == 0)
+        *out = acc * a.w_scale;
+}
+
+// sel[t][e]: from an entry of the token's candidate rows (ds_topk over ds_idx_score_cand) to the row. Grid (k, tokens).
+kernel void ds_cand_rows(device int* sel [[buffer(0)]], device const int* cand [[buffer(1)]],
+                         constant CandArgs& a [[buffer(2)]], uint2 gid [[thread_position_in_grid]])
+{
+    const uint n = (a.pos0 + a.t0 + gid.y + 1) / a.ratio;
+    device int* s = sel + uint64_t(gid.y) * a.k + gid.x;
+    *s = int(cand_row(uint(*s), n, cand + uint64_t(gid.y) * a.kblocks, a));
+}
+
 struct BlockArgs {
     uint stride;       // score row stride
     uint blk_stride;   // block row stride
@@ -417,25 +472,12 @@ kernel void ds_block_max(device const float* score [[buffer(0)]], device float* 
     blk[uint64_t(gid.y) * a.blk_stride + b] = b == nb - 1 ? INFINITY : m;
 }
 
-// score[t][i] = -inf where the token's candidate blocks (a flag per block) drop row i; nothing for a token with at
-// most kblocks blocks. Grid (stride, tokens).
-kernel void ds_block_mask(device float* score [[buffer(0)]], device const uchar* keep [[buffer(1)]],
-                          constant BlockArgs& a [[buffer(2)]], uint2 gid [[thread_position_in_grid]])
-{
-#pragma METAL fp math_mode(relaxed) // INF / NaN are values here (the default fast math assumes none: MSL 1.6.3)
-    const uint i = gid.x, n = (a.pos0 + a.t0 + gid.y + 1) / a.ratio;
-    if ((n + a.block - 1) / a.block <= a.kblocks)
-        return;
-    if (i < n && !keep[uint64_t(gid.y) * a.blk_stride + i / a.block])
-        score[uint64_t(gid.y) * a.stride + i] = -INFINITY;
-}
-
 struct TopkArgs {
     uint stride;      // v row stride
     uint k;
     uint ids_stride;  // ids row stride (rows: tokens from t0)
     uint flags_stride; // 0: no flags
-    uint pos0, t0, ratio;
+    uint pos0, t0, ratio; // ratio 0: every token has stride values
     uint block;       // n counts blocks of this many rows (1: rows)
 };
 
@@ -447,6 +489,41 @@ static uint fkey(float f)
         return 0;
     const uint u = as_type<uint>(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+constexpr constant uint kTopkCap = 2048;    // candidates the fast path keeps in threadgroup memory
+constexpr constant uint kTopkSample = 4096; // values it samples for their threshold (2 * kTopkCap: one buffer)
+
+// A per-thread count summed over the threadgroup of 1024; every thread gets the sum.
+static uint tg_sum(uint c, threadgroup uint* cnt, uint tid)
+{
+    c = simd_sum(c);
+    if (tid % 32 == 0)
+        cnt[tid / 32] = c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint s = 0;
+    for (uint i = 0; i < 32; ++i)
+        s += cnt[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return s;
+}
+
+// The rank of a thread's flag among the set flags of lower threads, and (total) how many are set.
+static uint tg_rank(bool f, threadgroup uint* cnt, uint tid, thread uint& total)
+{
+    const uint r = simd_prefix_exclusive_sum(f ? 1u : 0u), s = simd_sum(f ? 1u : 0u);
+    if (tid % 32 == 0)
+        cnt[tid / 32] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint before = 0, all = 0;
+    for (uint i = 0; i < 32; ++i) {
+        const uint x = cnt[i];
+        before += i < tid / 32 ? x : 0;
+        all += x;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    total = all;
+    return before + r;
 }
 
 // For each token (one threadgroup of 1024 threads each; grid (tokens)): the k largest of its n values (n: its
@@ -462,13 +539,118 @@ kernel void ds_topk(device const float* vall [[buffer(0)]], device int* idsall [
     threadgroup uint total;
     threadgroup uint base_out, base_eq;
     threadgroup uint sg_eq[32], sg_keep[32];
-    const uint rows = (a.pos0 + a.t0 + tok + 1) / a.ratio;
-    const uint n = (rows + a.block - 1) / a.block;
+    threadgroup uint buf[kTopkSample]; // the sample, then the candidates' keys [0, cap) and indices [cap, 2 cap)
+    const uint n = a.ratio ? ((a.pos0 + a.t0 + tok + 1) / a.ratio + a.block - 1) / a.block : a.stride;
     if (n <= a.k)
         return;
     device const float* v = vall + uint64_t(tok) * a.stride;
     device int* ids = idsall + uint64_t(tok) * a.ids_stride;
     device uchar* flags = flagsall + uint64_t(tok) * a.flags_stride;
+
+    // Fast path for many values: a threshold from a sample that ~(k + cap) / 2 of them reach, those values (in index
+    // order) into threadgroup memory in one pass, and the selection among them. It is the same selection: the k-th
+    // largest is at least the threshold when k or more reach it. Fewer, or more than fit: the full search below.
+    if (n > 2 * kTopkSample && 2 * a.k <= kTopkCap) {
+        for (uint j = tid; j < kTopkSample; j += NT)
+            buf[j] = fkey(v[uint64_t(j) * n / kTopkSample]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint q = max(1u, uint(uint64_t(a.k + kTopkCap) / 2 * kTopkSample / n));
+        uint t0 = 0; // the q-th largest sample key
+        for (int bit = 31; bit >= 0; --bit) {
+            const uint th = t0 | (1u << bit);
+            uint c = 0;
+            for (uint j = tid; j < kTopkSample; j += NT)
+                c += buf[j] >= th ? 1u : 0u;
+            if (tg_sum(c, cnt, tid) >= q)
+                t0 = th;
+        }
+        // Each simdgroup owns a contiguous span, so counting it, ranking the simdgroups, then writing keeps index
+        // order with one threadgroup barrier.
+        // Spans of whole 128-value steps: a lane takes 4 adjacent values a step.
+        const uint sg = tid / 32, lane = tid % 32, span = (n + 32 * 128 - 1) / (32 * 128) * 128;
+        const uint s0 = min(n, sg * span), s1 = min(n, s0 + span);
+        auto four = [&](uint i) {
+            uint4 k;
+            if (i + 4 <= s1) {
+                const float4 x = float4(*reinterpret_cast<device const packed_float4*>(v + i));
+                k = uint4(fkey(x.x), fkey(x.y), fkey(x.z), fkey(x.w));
+            } else {
+                for (uint e = 0; e < 4; ++e)
+                    k[e] = i + e < s1 ? fkey(v[i + e]) : 0;
+            }
+            return k;
+        };
+        auto reach = [&](uint4 k, uint i) {
+            return uint4(k.x >= t0 && i < s1, k.y >= t0 && i + 1 < s1, k.z >= t0 && i + 2 < s1, k.w >= t0 && i + 3 < s1);
+        };
+        uint c = 0;
+        for (uint i = s0 + lane * 4; i < s1; i += 128) {
+            const uint4 r = reach(four(i), i);
+            c += r.x + r.y + r.z + r.w;
+        }
+        c = simd_sum(c);
+        if (lane == 0)
+            cnt[sg] = c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint m = 0, at = 0; // values reaching t0, and those in lower simdgroups' spans
+        for (uint i = 0; i < 32; ++i) {
+            at += i < sg ? cnt[i] : 0;
+            m += cnt[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (m >= a.k && m <= kTopkCap) {
+            for (uint i0 = s0; i0 < s1; i0 += 128) {
+                const uint i = i0 + lane * 4;
+                const uint4 k = four(i), r = reach(k, i);
+                const uint mine = r.x + r.y + r.z + r.w;
+                uint w = at + simd_prefix_exclusive_sum(mine);
+                for (uint e = 0; e < 4; ++e) {
+                    if (r[e]) {
+                        buf[w] = k[e];
+                        buf[kTopkCap + w] = i + e;
+                        ++w;
+                    }
+                    if (i + e < s1 && a.flags_stride)
+                        flags[i + e] = 0;
+                }
+                at += simd_sum(mine);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        if (m >= a.k && m <= kTopkCap) {
+            uint kth = 0;
+            for (int bit = 31; bit >= 0; --bit) {
+                const uint th = kth | (1u << bit);
+                uint c = 0;
+                for (uint j = tid; j < m; j += NT)
+                    c += buf[j] >= th ? 1u : 0u;
+                if (tg_sum(c, cnt, tid) >= a.k)
+                    kth = th;
+            }
+            uint c = 0;
+            for (uint j = tid; j < m; j += NT)
+                c += buf[j] > kth ? 1u : 0u;
+            const uint quota = a.k - tg_sum(c, cnt, tid);
+            uint eq_base = 0, out_base = 0;
+            for (uint c0 = 0; c0 < m; c0 += NT) {
+                const uint j = c0 + tid;
+                const uint key = j < m ? buf[j] : 0;
+                const bool eq = j < m && key == kth;
+                uint eqs, kept;
+                const uint er = tg_rank(eq, cnt, tid, eqs);
+                const bool keep = j < m && (key > kth || (eq && eq_base + er < quota));
+                const uint kr = tg_rank(keep, cnt, tid, kept);
+                if (keep) {
+                    ids[out_base + kr] = int(buf[kTopkCap + j]);
+                    if (a.flags_stride)
+                        flags[buf[kTopkCap + j]] = 1;
+                }
+                eq_base += eqs;
+                out_base += kept;
+            }
+            return;
+        }
+    }
     // Largest t with count(key >= t) >= k.
     uint lo = 0;
     for (int bit = 31; bit >= 0; --bit) {

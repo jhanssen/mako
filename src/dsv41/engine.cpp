@@ -72,6 +72,10 @@ struct IdxArgs {
 struct BlockArgs {
     uint32_t stride, blk_stride, pos0, t0, ratio, block, kblocks;
 };
+struct CandArgs {
+    uint32_t dim, heads, pos0, t0, ratio, block, kblocks, k;
+    float w_scale;
+};
 struct TopkArgs {
     uint32_t stride, k, ids_stride, flags_stride, pos0, t0, ratio, block;
 };
@@ -322,12 +326,12 @@ uint64_t Engine::prefill_scratch(uint32_t chunk, uint32_t group) const
     const uint64_t E = cfg_.n_embd, hd = uint64_t(cfg_.hc) * E, k = cfg_.n_expert_used, nff = cfg_.n_ff_exp;
     const uint64_t HD = uint64_t(cfg_.n_head) * cfg_.head_dim, top = cfg_.indexer_top_k;
     const uint64_t eg = uint64_t(cfg_.engram.layers.size()) * cfg_.engram.columns() * cfg_.engram.head_dim;
-    const uint64_t blocks = opts_.max_ctx / std::max(1u, cfg_.candidate_block_size) + 2;
-    const uint64_t per_group = 3 * hd + 3 * 24 + 4 * E + 5 * E + eg + k * E + 2 * cfg_.n_expert + 64 + top + blocks / 4;
+    const uint64_t cand = cfg_.candidate_top_k_blocks; // a token's candidate blocks
+    const uint64_t per_group = 3 * hd + 3 * 24 + 4 * E + 5 * E + eg + k * E + 2 * cfg_.n_expert + 64 + top + cand;
     const uint64_t per_chunk = 3 * HD + 2 * cfg_.q_lora_rank + 6 * uint64_t(cfg_.head_dim) + 2 * uint64_t(cfg_.o_groups) *
                                cfg_.o_lora_rank + uint64_t(cfg_.indexer_heads) * (cfg_.indexer_dim + 1) + 3 * nff + HD / 2;
     const uint64_t scores = uint64_t(kAttnGroup) * cfg_.n_head * (cfg_.sliding_window + top) +
-                            (64ull << 20) / 4; // the indexer's
+                            (64ull << 20) / 4 + 64 * cand * cfg_.candidate_block_size; // the indexer's
     const uint64_t batch = std::min<uint64_t>(kBatchRows, uint64_t(group) * k) * (E / 2 + 2 * nff + nff / 2);
     const uint64_t staging = group >= kStageMinTokens ? staging_bytes() : 0;
     return (uint64_t(group) * per_group + uint64_t(chunk) * per_chunk + scores + batch) * 4 + staging + (96ull << 20);
@@ -628,7 +632,8 @@ void Engine::attention(MTL::ComputeCommandEncoder*& enc, const Layer& L, uint32_
     MTL::Buffer* sel = scratch("ds_sel", uint64_t(opts_.prefill_group) * top * 4);
     const uint32_t bs = cfg_.candidate_block_size, kb = cfg_.candidate_top_k_blocks;
     const uint32_t blk_stride = opts_.max_ctx / bs + 2;
-    MTL::Buffer* keep = scratch("ds_keep", uint64_t(opts_.prefill_group) * blk_stride);
+    // Each token's candidate blocks (increasing), from the candidate source layer for the index sources after it.
+    MTL::Buffer* cand_ids = scratch("ds_cand", uint64_t(opts_.prefill_group) * kb * 4);
     if (L.idx_src && comp && (pos0 + T) / ratio > top) {
         part(enc, "attn indexer");
         // first token with more than `top` rows
@@ -643,42 +648,66 @@ void Engine::attention(MTL::ComputeCommandEncoder*& enc, const Layer& L, uint32_
         const uint32_t S = std::clamp<uint32_t>(uint32_t((64ull << 20) / (uint64_t(stride) * 4)), 1, 64);
         MTL::Buffer* score = scratch("ds_score", uint64_t(S) * stride * 4);
         MTL::Buffer* blk = scratch("ds_blk", uint64_t(S) * blk_stride * 4);
-        MTL::Buffer* blk_ids = scratch("ds_blk_ids", uint64_t(S) * kb * 4);
         const int cand = cfg_.candidate_source_layer;
-        for (uint32_t t0 = t_s; t0 < T; t0 += S) {
+        // After the candidate stage, only the rows of its blocks are scored (as many a token at any length).
+        const bool restricted = cand >= 0 && cand < int(il) && (stride + bs - 1) / bs > kb;
+        for (uint32_t t0 = t_s; t0 < T && restricted; t0 += S) {
+            const uint32_t n = std::min(S, T - t0), m = kb * bs;
+            MTL::Buffer* sc = scratch("ds_score_cand", uint64_t(S) * m * 4);
+            const CandArgs ca{Di, Hi, pos0, t0, ratio, bs, kb, top, 1.0f / std::sqrt(float(Di * Hi))};
+            enc->setComputePipelineState(pso("ds_idx_score_cand"));
+            enc->setBuffer(iq, 0, 0);
+            enc->setBuffer(iw, 0, 1);
+            enc->setBuffer(ik_[L.owner].get(), 0, 2);
+            enc->setBuffer(sc, 0, 3);
+            enc->setBuffer(cand_ids, uint64_t(g0 + t0) * kb * 4, 4);
+            enc->setBytes(&ca, sizeof(ca), 5);
+            enc->dispatchThreads(MTL::Size(uint64_t(m) * 32, n, 1), MTL::Size(256, 1, 1));
+            after(enc, "ds_idx_score_cand");
+            const TopkArgs ta{m, top, top, 0, pos0, t0, 0, 1};
+            enc->setComputePipelineState(pso("ds_topk"));
+            enc->setBuffer(sc, 0, 0);
+            enc->setBuffer(sel, uint64_t(g0 + t0) * top * 4, 1);
+            enc->setBuffer(sc, 0, 2); // no flags
+            enc->setBytes(&ta, sizeof(ta), 3);
+            check_fit(pso("ds_topk"), MTL::Size(1024, 1, 1), "ds_topk");
+            for (int r = repeats("ds_topk"); r > 0; --r)
+                enc->dispatchThreadgroups(MTL::Size(n, 1, 1), MTL::Size(1024, 1, 1));
+            after(enc, "ds_topk");
+            enc->setComputePipelineState(pso("ds_cand_rows"));
+            enc->setBuffer(sel, uint64_t(g0 + t0) * top * 4, 0);
+            enc->setBuffer(cand_ids, uint64_t(g0 + t0) * kb * 4, 1);
+            enc->setBytes(&ca, sizeof(ca), 2);
+            enc->dispatchThreads(MTL::Size(top, n, 1), MTL::Size(256, 1, 1));
+            after(enc, "ds_cand_rows");
+        }
+        for (uint32_t t0 = t_s; t0 < T && !restricted; t0 += S) {
             const uint32_t n = std::min(S, T - t0);
             const IdxArgs ia{Di, Hi, stride, pos0, t0, ratio, 1.0f / std::sqrt(float(Di * Hi))};
             dispatch(enc, "ds_idx_score", {iq, iw, ik_[L.owner].get(), score}, &ia, sizeof(ia),
                      MTL::Size(uint64_t(stride) * 32, n, 1), MTL::Size(256, 1, 1));
-            // The candidate stage: the source layer keeps each token's best blocks of rows; later index sources
-            // score only those (no restriction while there are at most kb blocks).
+            // The candidate stage: the source layer keeps each token's best blocks of rows for the later index
+            // sources (no restriction while there are at most kb blocks).
             const BlockArgs ba{stride, blk_stride, pos0, t0, ratio, bs, kb};
             if (int(il) == cand && (stride + bs - 1) / bs > kb) {
                 dispatch(enc, "ds_block_max", {score, blk}, &ba, sizeof(ba), MTL::Size(blk_stride, n, 1),
                          MTL::Size(256, 1, 1));
-                const TopkArgs ta{blk_stride, kb, kb, blk_stride, pos0, t0, ratio, bs};
+                const TopkArgs ta{blk_stride, kb, kb, 0, pos0, t0, ratio, bs};
                 enc->setComputePipelineState(pso("ds_topk"));
                 enc->setBuffer(blk, 0, 0);
-                enc->setBuffer(blk_ids, 0, 1);
-                enc->setBuffer(keep, uint64_t(g0 + t0) * blk_stride, 2);
+                enc->setBuffer(cand_ids, uint64_t(g0 + t0) * kb * 4, 1);
+                enc->setBuffer(blk, 0, 2); // no flags
                 enc->setBytes(&ta, sizeof(ta), 3);
                 check_fit(pso("ds_topk"), MTL::Size(1024, 1, 1), "ds_topk");
                 for (int r = repeats("ds_topk"); r > 0; --r)
                     enc->dispatchThreadgroups(MTL::Size(n, 1, 1), MTL::Size(1024, 1, 1));
                 after(enc, "ds_topk");
-            } else if (cand >= 0 && cand < int(il) && (stride + bs - 1) / bs > kb) {
-                enc->setComputePipelineState(pso("ds_block_mask"));
-                enc->setBuffer(score, 0, 0);
-                enc->setBuffer(keep, uint64_t(g0 + t0) * blk_stride, 1);
-                enc->setBytes(&ba, sizeof(ba), 2);
-                enc->dispatchThreads(MTL::Size(stride, n, 1), MTL::Size(256, 1, 1));
-                after(enc, "ds_block_mask");
             }
             const TopkArgs ta{stride, top, top, 0, pos0, t0, ratio, 1};
             enc->setComputePipelineState(pso("ds_topk"));
             enc->setBuffer(score, 0, 0);
             enc->setBuffer(sel, uint64_t(g0 + t0) * top * 4, 1);
-            enc->setBuffer(keep, 0, 2);
+            enc->setBuffer(score, 0, 2); // no flags
             enc->setBytes(&ta, sizeof(ta), 3);
             check_fit(pso("ds_topk"), MTL::Size(1024, 1, 1), "ds_topk");
             for (int r = repeats("ds_topk"); r > 0; --r)
