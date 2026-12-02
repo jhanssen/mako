@@ -792,8 +792,18 @@ bool ExpertArena::reclaim()
             table[l * n_expert_ + e] = int32_t(s);
             loads.emplace_back(e, int32_t(s));
         }
-        if (!loads.empty())
+        if (loads.empty())
+            continue;
+        try {
             read_into(l, loads, true);
+        } catch (const std::exception& ex) { // the slots hold parts of the experts: empty again, filled on demand
+            for (const auto& [e, s] : loads) {
+                table[l * n_expert_ + e] = -1;
+                slot_expert_[l][s] = -1;
+            }
+            log::warn("refilling the taken-back expert slots: {}", ex.what());
+            return false;
+        }
     }
     return all;
 }

@@ -346,8 +346,13 @@ EngineBase::ScratchLoan::~ScratchLoan()
         auto it = kept_.find(kv.first);
         return it == kept_.end() || it->second != kv.second.get();
     });
-    if (!e_.pressure_lent_)
+    if (e_.pressure_lent_)
+        return;
+    try { // runs while a failed request unwinds too: nothing may leave a destructor
         e_.arena_->reclaim();
+    } catch (const std::exception& ex) {
+        log::warn("taking back the lent expert slots: {}", ex.what());
+    }
 }
 
 void EngineBase::save_profile(const std::filesystem::path& path, bool merge) const
