@@ -1436,33 +1436,31 @@ void Engine::draft_moe(MTL::ComputeCommandEncoder*& enc, const Layer& L, uint32_
     enc->dispatchThreadgroups(MTL::Size(T, 1, 1), MTL::Size(32, 1, 1));
     after(enc, "moe_route");
     ffn_dense(enc, L.moe.sh_gate, L.moe.sh_up, L.moe.sh_down, xn, sho, L.moe.clamp_sh, T);
-    MTL::Buffer* g = scratch("dr_g", uint64_t(k) * nff * 4);
-    MTL::Buffer* u = scratch("dr_u", uint64_t(k) * nff * 4);
-    MTL::Buffer* m = scratch("dr_m", uint64_t(k) * nff * 4);
-    MTL::Buffer* y = scratch("dr_y", uint64_t(k) * E * 4);
+    MTL::Buffer* g = scratch("dr_g", uint64_t(T) * k * nff * 4);
+    MTL::Buffer* u = scratch("dr_u", uint64_t(T) * k * nff * 4);
+    MTL::Buffer* m = scratch("dr_m", uint64_t(T) * k * nff * 4);
+    MTL::Buffer* y = scratch("dr_y", uint64_t(T) * k * E * 4);
     const auto& ex = drafter_->experts[b];
-    const SwigluArgs sa{k * nff, L.moe.clamp_exp > 1e-6f ? L.moe.clamp_exp : 0.0f};
+    const SwigluArgs sa{T * k * nff, L.moe.clamp_exp > 1e-6f ? L.moe.clamp_exp : 0.0f};
     const CombineArgs ca{E, k};
+    for (int q = 0; q < 3; ++q) {
+        mtl::Gemv::Args a;
+        a.type = ex[q].type;
+        a.k = uint32_t(ex[q].dims[0]);
+        a.n = uint32_t(ex[q].dims[1]);
+        a.t = T;
+        a.batch = k;
+        a.x_shared = q < 2;
+        a.ids_stride = 16 * 4;
+        gemv_->encode_indexed(enc, a, ex[q].buf, ex[q].off, drafter_->part_bytes[q], sel, 0, q < 2 ? xn : m, 0,
+                              q == 0 ? g : q == 1 ? u : y, 0);
+        after(enc, "draft expert");
+        if (q == 1)
+            dispatch(enc, "swiglu", {g, u, m}, &sa, sizeof(sa), MTL::Size(T * k * nff, 1, 1), MTL::Size(256, 1, 1));
+    }
     for (uint32_t t = 0; t < T; ++t) {
-        for (int q = 0; q < 3; ++q) {
-            mtl::Gemv::Args a;
-            a.type = ex[q].type;
-            a.k = uint32_t(ex[q].dims[0]);
-            a.n = uint32_t(ex[q].dims[1]);
-            a.t = 1;
-            a.batch = k;
-            a.x_shared = q < 2;
-            MTL::Buffer* in = q < 2 ? xn : m;
-            const uint64_t in_off = q < 2 ? uint64_t(t) * E * 4 : 0;
-            MTL::Buffer* out = q == 0 ? g : q == 1 ? u : y;
-            gemv_->encode_indexed(enc, a, ex[q].buf, ex[q].off, drafter_->part_bytes[q], sel, uint64_t(t) * 64, in,
-                                  in_off, out, 0);
-            after(enc, "draft expert");
-            if (q == 1)
-                dispatch(enc, "swiglu", {g, u, m}, &sa, sizeof(sa), MTL::Size(k * nff, 1, 1), MTL::Size(256, 1, 1));
-        }
         enc->setComputePipelineState(pso("moe_combine"));
-        enc->setBuffer(y, 0, 0);
+        enc->setBuffer(y, uint64_t(t) * k * E * 4, 0);
         enc->setBuffer(ew, uint64_t(t) * 64, 1);
         enc->setBuffer(sho, uint64_t(t) * E * 4, 2);
         enc->setBuffer(ffo, uint64_t(t) * E * 4, 3);

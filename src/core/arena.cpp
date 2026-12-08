@@ -163,13 +163,14 @@ ExpertArena::ExpertArena(MTL::Device* dev, uint64_t max_buffer, std::vector<Laye
     n_used_ = n_used;
     if (const char* p = std::getenv("MAKO_ARENA_TRACE"))
         trace_ = std::fopen(p, "wb");
-    // The profile only seeds the scores (a tenth of a use per count), so the session's recent routing soon
-    // outweighs it.
+    // The profile seeds the scores as if it were 128 steps of routing, so the session's own soon outweighs it.
     score_.assign(nl, std::vector<double>(n_expert, 0.0));
     for (size_t l = 0; l < nl && l < counts.size(); ++l)
-        if (counts[l].size() == n_expert)
+        if (counts[l].size() == n_expert) {
+            const double total = std::accumulate(counts[l].begin(), counts[l].end(), 0.0);
             for (uint32_t e = 0; e < n_expert; ++e)
-                score_[l][e] = 0.1 * double(counts[l][e]);
+                score_[l][e] = total > 0 ? 128.0 * n_used * double(counts[l][e]) / total : 0.0;
+        }
     const bool profiled = std::ranges::any_of(counts, [&](const auto& c) { return c.size() == n_expert; });
     for (size_t l = 0; l < nl; ++l) {
         if (!slot_bytes[l])

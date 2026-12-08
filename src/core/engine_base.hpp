@@ -133,8 +133,8 @@ protected:
     // T (<= kMaxDecodeTokens) tokens' routed FFN plus shared expert of arena row il, rows of xn into rows of ffo.
     // With `sho_out` the shared expert's output stays there and goes through `between` (an encoder hook, e.g. an
     // ablation) before it is combined.
-    // With `next` (arena row il + ahead's weights) and predict_k, one token's step also predicts that layer's top
-    // predict_k experts from this layer's FFN input, and the ones not resident are read ahead (ExpertArena::prefetch).
+    // With `next` (arena row il + ahead's weights) and predict_k, each token also predicts that layer's top predict_k
+    // experts from this layer's FFN input, and the ones not resident are read ahead (ExpertArena::prefetch).
     void moe_decode(MTL::CommandBuffer* cb, MTL::ComputeCommandEncoder*& enc, const MoeWeights& w, uint32_t il,
                     MTL::Buffer* xn, MTL::Buffer* ffo, uint32_t T,
                     const std::function<void(MTL::ComputeCommandEncoder*&, MTL::Buffer* sho)>& between = {},

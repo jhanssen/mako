@@ -906,13 +906,16 @@ struct PredictArgs {
 };
 
 // The k best experts by selection score (route_score + bias) of a layer's router logits that its slot table lacks,
-// in score order, then -1 (rows of 16). One simdgroup.
+// in score order, then -1 (rows of 16). A simdgroup per token.
 kernel void moe_predict(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]],
                         device const int* slots [[buffer(2)]], device int* out [[buffer(3)]],
-                        constant PredictArgs& a [[buffer(4)]], uint lane [[thread_position_in_threadgroup]])
+                        constant PredictArgs& a [[buffer(4)]], uint lane [[thread_position_in_threadgroup]],
+                        uint tok [[threadgroup_position_in_grid]])
 {
 #pragma METAL fp math_mode(relaxed) // INF / NaN are values here (the default fast math assumes none: MSL 1.6.3)
     constexpr uint K = 16;
+    logits += tok * a.n_expert;
+    out += tok * 16;
     float v[K];
     for (uint k = 0; k < K; ++k) {
         const uint e = lane + 32 * k;

@@ -657,11 +657,13 @@ void EngineBase::serve_moe(MTL::CommandBuffer* cb, bool block)
         // Before the event: the reads ahead evict from row il + predicted's slot table, which the GPU must not be
         // routing yet (ExpertArena::prefetch).
         if (predicted) { // arena row il + predicted
-            const auto* pred = static_cast<const int32_t*>(scratch("mpred", uint64_t(arena_rows) * 64)->contents()) +
-                               uint64_t(il) * 16;
-            std::vector<int> ahead;
-            for (int i = 0; i < 16 && pred[i] >= 0; ++i)
-                ahead.push_back(pred[i]);
+            const auto* pred =
+                static_cast<const int32_t*>(scratch("mpred", uint64_t(arena_rows) * kMaxDecodeTokens * 64)->contents()) +
+                uint64_t(il) * kMaxDecodeTokens * 16;
+            std::vector<int> ahead; // prefetch() skips repeats
+            for (uint32_t t = 0; t < T; ++t)
+                for (int i = 0; i < 16 && pred[t * 16 + i] >= 0; ++i)
+                    ahead.push_back(pred[t * 16 + i]);
             if (!ahead.empty())
                 arena_->prefetch(il + predicted, ahead);
         }
@@ -827,18 +829,19 @@ void EngineBase::moe_decode(MTL::CommandBuffer* cb, MTL::ComputeCommandEncoder*&
     }
     // The prediction costs a router GEMV: skipped while reads ahead are not paying off (ExpertArena decides).
     const bool predict =
-        !resident && next && predict_k && T == 1 && il + ahead < arena_rows && arena_->prefetch_worthwhile();
+        !resident && next && predict_k && il + ahead < arena_rows && arena_->prefetch_worthwhile();
     if (predict) {
-        MTL::Buffer* rnext = scratch("rlog_next", uint64_t(dims_.n_expert) * 4);
-        gemv(enc, next->router, xn, 0, rnext, 0, 1, 1);
+        MTL::Buffer* rnext = scratch("rlog_next", uint64_t(T) * dims_.n_expert * 4);
+        gemv(enc, next->router, xn, 0, rnext, 0, 1, T);
         const uint32_t pa[3] = {dims_.n_expert, std::min<uint32_t>(predict_k, 16), uint32_t(routing_.score)};
         enc->setComputePipelineState(pso("moe_predict"));
         enc->setBuffer(rnext, 0, 0);
         enc->setBuffer(next->bias.buf, next->bias.off, 1);
         enc->setBuffer(arena_->slot_table(), uint64_t(il + ahead) * dims_.n_expert * 4, 2);
-        enc->setBuffer(scratch("mpred", uint64_t(arena_rows) * 64), uint64_t(il) * 64, 3);
+        enc->setBuffer(scratch("mpred", uint64_t(arena_rows) * kMaxDecodeTokens * 64),
+                       uint64_t(il) * kMaxDecodeTokens * 64, 3);
         enc->setBytes(pa, sizeof(pa), 4);
-        enc->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(32, 1, 1));
+        enc->dispatchThreadgroups(MTL::Size(T, 1, 1), MTL::Size(32, 1, 1));
         after(enc, "moe_predict");
     }
     const uint64_t v = resident ? 0 : ++event_value_;
