@@ -3,7 +3,8 @@
 // connection closed) while it reasons, then a request that leaves that reply out and adds a user message. The
 // scripted stand-in replies with other tokens than the template's rendering encodes to (one a character), so the
 // context holds every reply respelled. The request after the cancel must read only what follows the second reply
-// (not the prompt again from the first reply).
+// (not the prompt again from the first reply). Then another conversation with the same system prompt must start
+// from the checkpoint before its first user turn.
 //   server_cancel_test <model.gguf>
 #include "chat/template.hpp"
 #include "gguf/gguf.hpp"
@@ -264,6 +265,12 @@ int main(int argc, char** argv)
     model.prefilled = 0;
     const Streamed r4 = post(opts.port, ms);
     const size_t read = model.prefilled;
+    // Another conversation with the same system prompt and tools: read from its first user turn on.
+    const std::vector<Message> other = {ms[0], {"user", "Write the release notes", ""}};
+    model.script = reply_tokens(*tok, tmpl, other, {"assistant", "Notes written.", "Writing them"});
+    model.prefilled = 0;
+    const Streamed r5 = post(opts.port, other);
+    const size_t read_other = model.prefilled;
 
     std::fflush(stderr);
     dup2(saved_err, 2);
@@ -295,6 +302,11 @@ int main(int argc, char** argv)
     check(read <= whole - before + 2,
           std::format("after the cancel only the messages after the second reply are read: {} of {} tokens (they are {})",
                       read, whole, whole - before));
+    const size_t other_whole = tokens(other, true), shared = tokens({ms[0]}, false);
+    check(r5.content == "Notes written." && read_other <= other_whole - shared + 2,
+          std::format("a new conversation with the same system prompt reads from its first user turn: {} of {} tokens "
+                      "(the turn is {})",
+                      read_other, other_whole, other_whole - shared));
     server.stop();
     t.join();
     std::println("{} failures", failures);

@@ -112,7 +112,7 @@ struct Server::Impl {
     ServerOptions opts;
     ThinkingOptions thinking;
     gen::SessionPool pool;
-    int32_t user_turn = -1; // the template's user-turn token: the system prompt and tools come before the first
+    std::vector<int32_t> user_turn; // the tokens opening a user turn: the system prompt and tools come before the first
     std::atomic<uint32_t> in_flight = 0; // accepted chat requests, generating or waiting
     httplib::Server http;
     std::atomic<uint64_t> next_id = 0; // handlers run on several threads
@@ -126,9 +126,16 @@ struct Server::Impl {
     {
         models.attach(pool, opts.model_id);
         thinking.default_effort = opts.reasoning_effort;
-        user_turn = tok.find("<|user|>");
-        if (user_turn < 0)
-            user_turn = tok.find("<｜User｜>");
+        for (const char* t : {"<|user|>", "<｜User｜>"})
+            if (const int32_t id = tok.find(t); id >= 0 && user_turn.empty())
+                user_turn = {id};
+        // Hy4: the role's name between two control tokens.
+        if (const int32_t start = tok.find("<｜hy_start:opensource｜>"), middle = tok.find("<｜hy_middle:opensource｜>");
+            user_turn.empty() && start >= 0 && middle >= 0) {
+            user_turn = {start};
+            std::ranges::copy(tok.encode("user", false), std::back_inserter(user_turn));
+            user_turn.push_back(middle);
+        }
     }
 
     using ErrorBody = std::function<std::string(const std::string&, const char*)>;
@@ -242,7 +249,7 @@ bool Server::Impl::generate(const std::string& id, const std::vector<int32_t>& p
     std::vector<std::shared_ptr<const vision::Encoder::Output>> held;
     cr.gen.prefill_piece = opts.prefill_piece;
     // Conversations with the same system prompt and tools share everything before the first user turn.
-    if (const auto it = std::ranges::find(prompt, user_turn); user_turn >= 0 && it != prompt.end())
+    if (const auto it = std::ranges::search(prompt, user_turn).begin(); !user_turn.empty() && it != prompt.end())
         cr.gen.fork_point = size_t(it - prompt.begin());
     cr.gen.stop_tokens = {tok.eos(), tok.eot(), tok.find("<|observation|>")};
     cr.gen.text = gen::GenerateParams::Text{

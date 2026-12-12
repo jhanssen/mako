@@ -8,7 +8,8 @@
 //   from before the first reply;
 // - a reply cut off and left out of the next prompt, which adds a message instead (a client's cancel): the
 //   respelled context is kept up to that prompt's last token, not read again from the first respelled token;
-// - a prompt no conversation can keep: where it left the closest one is reported.
+// - a prompt no conversation can keep: where it left the closest one is reported;
+// - an image after a respelled reply: the same image is stepped over, through later turns; another one diverges.
 #include "gen/pool.hpp"
 #include "gen/session.hpp"
 
@@ -226,6 +227,54 @@ int main()
                   r.diverged->held == 11,
               std::format("a new conversation: where the prompt left the old one is reported (fresh {}, at {}, held {})",
                           pick.fresh, r.diverged ? int(r.diverged->at) : -1, r.diverged ? int(r.diverged->held) : -1));
+    }
+    {
+        // An agent's turns: a reply spelled otherwise, a tool result with an image, then more turns (the checkpoints
+        // between the reply and the image are dropped); each turn reads only what it adds.
+        Recorder m;
+        mako::gen::SessionPool pool(m, 1 << 20);
+        static float pads[2 * 4] = {};
+        V prompt = {0, 1, 3};
+        V reply = {5, 6, 4};
+        for (int turn = 0; turn < 7; ++turn) {
+            auto p = params(reply);
+            if (turn > 0)
+                p.input_rows = {{.rows = {.pos = 7, .count = 2, .rows = pads}, .key = 42}};
+            mako::gen::GenerateResult r;
+            mako::gen::SessionPool::Pick pick;
+            pool.generate(prompt, p, {}, r, pick);
+            const size_t read = r.prompt_tokens - r.reused_tokens;
+            if (turn > 0)
+                check(read <= 5 && pool.size() == 1,
+                      std::format("turn {} after an image past a respelled reply: reads {} of {} (reused {}, "
+                                  "respelled {}, conversations {})",
+                                  turn + 1, read, r.prompt_tokens, r.reused_tokens, r.respelled, pool.size()));
+            // The client renders each reply's "." "\n" as ".\n"; the first tool result is an image (pads "b" "b").
+            for (size_t i = 0; i < reply.size(); ++i)
+                if (i + 1 < reply.size() && reply[i] == 5 && reply[i + 1] == 6)
+                    prompt.push_back(7), ++i;
+                else
+                    prompt.push_back(reply[i]);
+            const V next = turn == 0 ? V{8, 0, 1, 1, 3} : V{8, 0, 3};
+            prompt.insert(prompt.end(), next.begin(), next.end());
+            reply = turn == 0 ? V{5, 6, 4} : V{4};
+        }
+    }
+    {
+        // Another image where the context has one: the prompt diverges there.
+        Recorder m;
+        mako::gen::Session s(m);
+        static float pads[2 * 4] = {};
+        auto p = params({4});
+        p.input_rows = {{.rows = {.pos = 8, .count = 2, .rows = pads}, .key = 42}};
+        s.generate(V{0, 1, 3, 5, 6, 4, 8, 0, 1, 1, 3}, p); // context: ... <end> a [image 42] <c> x
+        p = params({});
+        p.input_rows = {{.rows = {.pos = 7, .count = 2, .rows = pads}, .key = 43}};
+        const auto r = s.generate(V{0, 1, 3, 7, 4, 8, 0, 1, 1, 3, 4, 8, 0, 3}, p);
+        check(r.diverged && r.diverged->at == 8 && r.diverged->prompt_at == 7 && r.reused_tokens <= 8,
+              std::format("another image after a respelled reply: diverges at it (at {} and the prompt's {}, reused {})",
+                          r.diverged ? int(r.diverged->at) : -1, r.diverged ? int(r.diverged->prompt_at) : -1,
+                          r.reused_tokens));
     }
     std::println("{} failures", failures);
     return failures ? 1 : 0;

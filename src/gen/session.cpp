@@ -231,9 +231,16 @@ std::optional<Session::Respelled> Session::respell(std::span<const int32_t> prom
     // From d on: control tokens must be the same, plain tokens spell the same text. `a` and `b` hold the context's
     // and the prompt's text past the last place both are at a token boundary (the furthest before the prompt's end:
     // upto, at); the context's text may end inside one of the prompt's tokens (the rest of its text, encoded again).
+    // An input-row span on both sides with the same key, rows and tokens is stepped over (moved: the prompt's and the
+    // context's positions of each).
     size_t i = d, j = d, upto = d, at = d, same = 0;
     bool whole = false;
     std::string a, b;
+    std::vector<std::pair<size_t, size_t>> moved;
+    const auto span_at = [](std::span<const GenerateParams::PromptRows> spans, size_t pos) {
+        const auto it = std::ranges::find_if(spans, [&](const auto& k) { return k.rows.pos == pos; });
+        return it != spans.end() ? &*it : nullptr;
+    };
     while (true) {
         if (a.size() == b.size()) {
             a.clear(), b.clear(), same = 0;
@@ -244,8 +251,19 @@ std::optional<Session::Respelled> Session::respell(std::span<const int32_t> prom
             if (j == n)
                 break;
             upto = i, at = j;
-            if (key_at(i) || key_in(rows, j))
-                break;
+            if (key_at(i) || key_in(rows, j)) {
+                const auto* c = span_at(keys_, i);
+                const auto* q = span_at(rows, j);
+                if (!c || !q || c->key != q->key || c->rows.count != q->rows.count)
+                    break;
+                const size_t len = c->rows.count;
+                if (i + len > held || j + len > n ||
+                    !std::equal(ctx_.begin() + i, ctx_.begin() + i + len, prompt.begin() + j))
+                    break;
+                moved.emplace_back(j, i);
+                i += len, j += len;
+                continue;
+            }
             if (t.control(ctx_[i]) || t.control(prompt[j])) {
                 if (ctx_[i] != prompt[j])
                     break;
@@ -301,6 +319,9 @@ std::optional<Session::Respelled> Session::respell(std::span<const int32_t> prom
     for (auto& row : r.rows)
         if (row.rows.pos >= at)
             row.rows.pos = uint32_t(int64_t(row.rows.pos) + shift);
+        else if (const auto m = std::ranges::find(moved, size_t(row.rows.pos), &std::pair<size_t, size_t>::first);
+                 m != moved.end())
+            row.rows.pos = uint32_t(m->second);
     return r;
 }
 
