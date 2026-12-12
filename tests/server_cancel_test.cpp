@@ -4,7 +4,7 @@
 // scripted stand-in replies with other tokens than the template's rendering encodes to (one a character), so the
 // context holds every reply respelled. The request after the cancel must read only what follows the second reply
 // (not the prompt again from the first reply). Then another conversation with the same system prompt must start
-// from the checkpoint before its first user turn.
+// from the checkpoint before its first user turn, and a reply cancelled while it writes a tool call must stop then.
 //   server_cancel_test <model.gguf>
 #include "chat/template.hpp"
 #include "gguf/gguf.hpp"
@@ -49,12 +49,13 @@ public:
 
     std::vector<int32_t> script;
     std::atomic<int> step_ms = 0;
-    std::atomic<size_t> prefilled = 0;
+    std::atomic<size_t> prefilled = 0, stepped = 0;
 
     const std::vector<float>& step(int32_t) override
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(step_ms.load()));
         ++pos_;
+        ++stepped;
         return next();
     }
     const std::vector<float>& prefill(std::span<const int32_t> tokens, const std::function<bool()>&,
@@ -115,6 +116,7 @@ const std::string kTools =
 
 struct Message {
     std::string role, content, reasoning;
+    std::string calls = {}; // tool_calls, as JSON
 };
 
 std::string messages_json(const std::vector<Message>& ms)
@@ -126,6 +128,8 @@ std::string messages_json(const std::vector<Message>& ms)
         out += std::format(R"({{"role":"{}","content":{})", m.role, quoted(m.content));
         if (!m.reasoning.empty())
             out += std::format(R"(,"reasoning_content":{})", quoted(m.reasoning));
+        if (!m.calls.empty())
+            out += std::format(R"(,"tool_calls":{})", m.calls);
         out += "}";
     }
     return out + "]";
@@ -201,6 +205,13 @@ Streamed post(int port, const std::vector<Message>& ms, size_t cut_after = 0)
     return s;
 }
 
+// A request in flight, by the server's status.
+bool server_busy(int port)
+{
+    const auto res = httplib::Client("127.0.0.1", port).Get("/v1/status");
+    return !res || res->body.find(R"("in_flight":0,)") == std::string::npos;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -271,6 +282,23 @@ int main(int argc, char** argv)
     model.prefilled = 0;
     const Streamed r5 = post(opts.port, other);
     const size_t read_other = model.prefilled;
+    // A reply cancelled while it writes a tool call (its arguments are sent whole, so its tokens send nothing): the
+    // server stops when the connection closes, not at the call's end.
+    std::string path(600, 'x');
+    const std::string call = std::format(
+        R"([{{"id":"c1","type":"function","function":{{"name":"read","arguments":{{"path":"{}"}}}}}}])", path);
+    const std::vector<Message> asked = {ms[0], {"user", "Read the long file", ""}};
+    model.script = reply_tokens(*tok, tmpl, asked, {"assistant", "", "Reading it", call});
+    const size_t call_tokens = model.script.size();
+    model.step_ms = 10;
+    model.stepped = 0;
+    const Streamed r6 = post(opts.port, asked, std::string("Reading it").size());
+    const auto cut_at = std::chrono::steady_clock::now();
+    for (int i = 0; i < 500 && server_busy(opts.port); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const double stop_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cut_at).count();
+    const size_t stepped = model.stepped;
+    model.step_ms = 0;
 
     std::fflush(stderr);
     dup2(saved_err, 2);
@@ -307,6 +335,10 @@ int main(int argc, char** argv)
           std::format("a new conversation with the same system prompt reads from its first user turn: {} of {} tokens "
                       "(the turn is {})",
                       read_other, other_whole, other_whole - shared));
+    check(r6.cut && stepped < call_tokens / 4,
+          std::format("cancelled while writing a tool call: stopped after {} of the reply's {} tokens ({:.0f} ms after "
+                      "the close)",
+                      stepped, call_tokens, stop_ms));
     server.stop();
     t.join();
     std::println("{} failures", failures);

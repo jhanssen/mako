@@ -163,13 +163,13 @@ struct Server::Impl {
         size_t conversation = 0;
         size_t loop_keep = 0; // a loop ended the answer: the generated tokens up to its first time through
     };
-    // Runs request `id` in its turns, on its conversation; on_delta gets each increment (false: the client went
-    // away), `idle` each token that adds none, `begin` runs when its first turn comes (false: give up). False when it
-    // gave up before generating.
+    // Runs request `id` in its turns, on its conversation; on_delta gets each increment and `idle` each token that
+    // adds none (false from either: the client went away), `begin` runs when its first turn comes (false: give up).
+    // False when it gave up before generating.
     bool generate(const std::string& id, const std::vector<int32_t>& prompt, ChatRequest& cr, OutputParser& parser,
                   const std::function<bool(const Delta&)>& on_delta, bool& stopped, Images* images,
                   const std::function<bool()>& begin, gen::GenerateResult& r, Outcome& out,
-                  const std::function<void()>& idle = {});
+                  const std::function<bool()>& idle = {});
     CacheCounters cache() const { return opts.cache_counters ? opts.cache_counters() : CacheCounters{}; }
     // Takes request `id` off the status board when it ends (with its result once finished() is called).
     struct OnBoard {
@@ -244,7 +244,7 @@ void Server::Impl::encode_images(const Images& images, size_t reused,
 bool Server::Impl::generate(const std::string& id, const std::vector<int32_t>& prompt, ChatRequest& cr,
                             OutputParser& parser, const std::function<bool(const Delta&)>& on_delta, bool& stopped,
                             Images* images, const std::function<bool()>& begin, gen::GenerateResult& r, Outcome& out,
-                            const std::function<void()>& idle)
+                            const std::function<bool()>& idle)
 {
     std::vector<std::shared_ptr<const vision::Encoder::Output>> held;
     cr.gen.prefill_piece = opts.prefill_piece;
@@ -347,8 +347,10 @@ bool Server::Impl::generate(const std::string& id, const std::vector<int32_t>& p
             client_gone = true;
             return false;
         }
-        if (d.empty() && idle)
-            idle();
+        if (d.empty() && idle && !idle()) {
+            client_gone = true;
+            return false;
+        }
         stopped = !more;
         ++generated;
         if (generated == 1 || generated % 64 == 0) {
@@ -511,10 +513,10 @@ void Server::Impl::serve(const httplib::Request& req, httplib::Response& res, co
             // A delta the protocol does not send (hidden reasoning) still keeps the stream alive and notices a close.
             const auto on_delta = [&](const Delta& d) {
                 const std::string s = proto->delta(d);
-                return s.empty() ? keepalive() : write(s);
+                return s.empty() ? !shared->gen.cancelled() : write(s);
             };
             if (!generate(id, prompt, *shared, parser, on_delta, stopped, images.get(), begin, r, out,
-                          [&] { keepalive(); }))
+                          [&] { return !shared->gen.cancelled(); }))
                 return false; // gave up while waiting
             const End e = out.loop_keep ? End::stop : end_of(r, parser, stopped);
             log_divergence(id, r, tok);
