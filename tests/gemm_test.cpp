@@ -1,8 +1,8 @@
 // Prefill GEMM against CPU dequantization on real tensors, for several token counts, plus its speed. For expert
 // tensors (one expert's matrix) and formats without CPU dequantization the reference is the per-format GEMV.
 //   gemm_test <model shard.gguf> [tensor ...]
-//   gemm_test --synthetic   random blocks of formats no test model carries (IQ4_XS, IQ2_XS, IQ1_S, IQ1_M), against
-//                           the GEMV; random BF16 weights with bfloat activations, against the CPU; rows shorter than
+//   gemm_test --synthetic   random blocks of formats no test model carries (IQ4_XS, IQ2_XS, IQ1_S, IQ1_M against the
+//                           GEMV, Q3_K against the CPU, its fused gate-up GEMM too); random BF16 weights with bfloat activations, against the CPU; rows shorter than
 //                           the GEMM's 256-column steps (Q8_0 of 192, F32 of 128), against the CPU
 // The activations are followed by NaNs, so a GEMM reading past the ends of their rows fails.
 // For an expert gate tensor (ffn_gate_exps) with its up tensor: the fused gate-up-SwiGLU GEMM against the two GEMMs and
@@ -28,19 +28,12 @@
 
 namespace {
 
-int glu_check(const mako::mtl::Context& ctx, mako::mtl::Gemm& gemm, const mako::gguf::File& f, const std::string& gate,
-              std::mt19937& rng)
+// One gate and one up matrix (k x n, `type`) of `mat` bytes each.
+int glu_check(const mako::mtl::Context& ctx, mako::mtl::Gemm& gemm, mako::gguf::Type type, uint32_t k, uint32_t n,
+              const std::byte* gate_w, const std::byte* up_w, const std::string& gate, std::mt19937& rng)
 {
-    std::string up_name = gate;
-    up_name.replace(up_name.find("ffn_gate_exps"), 13, "ffn_up_exps");
-    const mako::gguf::Tensor *g = f.tensor(gate), *u = f.tensor(up_name);
-    if (!g || !u || u->type != g->type || u->dims != g->dims) {
-        std::println("{:28} no up tensor of its type and shape: fused GEMM not checked", gate);
-        return 0;
-    }
-    const uint32_t k = uint32_t(g->dims[0]), n = uint32_t(g->dims[1]);
-    const auto tr = mako::gguf::traits(g->type);
-    if (!mako::mtl::Gemm::supports_glu(g->type, k)) {
+    const auto tr = mako::gguf::traits(type);
+    if (!mako::mtl::Gemm::supports_glu(type, k)) {
         std::println("{:28} {}: no fused GEMM", gate, tr.name);
         return 1;
     }
@@ -52,8 +45,8 @@ int glu_check(const mako::mtl::Context& ctx, mako::mtl::Gemm& gemm, const mako::
     constexpr uint32_t copies = 64;
     auto wg = buffer(mat * copies), wu = buffer(mat * copies);
     for (uint32_t c = 0; c < copies; ++c) {
-        std::memcpy(static_cast<char*>(wg->contents()) + c * mat, f.data(*g).data() + 7 * mat, mat);
-        std::memcpy(static_cast<char*>(wu->contents()) + c * mat, f.data(*u).data() + 7 * mat, mat);
+        std::memcpy(static_cast<char*>(wg->contents()) + c * mat, gate_w, mat);
+        std::memcpy(static_cast<char*>(wu->contents()) + c * mat, up_w, mat);
     }
     auto lib = ctx.load(mako::mtl::kernels_metallib());
     auto swiglu = ctx.pipeline(lib.get(), "swiglu_half");
@@ -68,8 +61,8 @@ int glu_check(const mako::mtl::Context& ctx, mako::mtl::Gemm& gemm, const mako::
     auto gb = buffer(uint64_t(n) * most * 4), ub = buffer(uint64_t(n) * most * 4);
     auto ref = buffer(uint64_t(n) * most * 2), out = buffer(uint64_t(n) * most * 2);
     auto separate = [&](MTL::ComputeCommandEncoder* enc, uint32_t t, float limit, uint64_t w_off) {
-        gemm.encode(enc, g->type, k, n, t, wg.get(), w_off, xh.get(), 0, gb.get(), 0);
-        gemm.encode(enc, g->type, k, n, t, wu.get(), w_off, xh.get(), 0, ub.get(), 0);
+        gemm.encode(enc, type, k, n, t, wg.get(), w_off, xh.get(), 0, gb.get(), 0);
+        gemm.encode(enc, type, k, n, t, wu.get(), w_off, xh.get(), 0, ub.get(), 0);
         enc->memoryBarrier(MTL::BarrierScopeBuffers);
         const mako::kernels::SwigluArgs sa{t * n, limit};
         enc->setComputePipelineState(swiglu.get());
@@ -85,7 +78,7 @@ int glu_check(const mako::mtl::Context& ctx, mako::mtl::Gemm& gemm, const mako::
             auto* cb = ctx.queue()->commandBuffer();
             auto* enc = cb->computeCommandEncoder();
             separate(enc, t, limit, 0);
-            gemm.encode_glu(enc, g->type, k, n, t, wg.get(), 0, wu.get(), 0, xh.get(), 0, out.get(), 0, limit);
+            gemm.encode_glu(enc, type, k, n, t, wg.get(), 0, wu.get(), 0, xh.get(), 0, out.get(), 0, limit);
             enc->endEncoding();
             cb->commit();
             cb->waitUntilCompleted();
@@ -107,7 +100,7 @@ int glu_check(const mako::mtl::Context& ctx, mako::mtl::Gemm& gemm, const mako::
                 for (int d = 0; d < n_disp; ++d) {
                     const uint64_t w_off = uint64_t(d % copies) * mat;
                     if (fused)
-                        gemm.encode_glu(enc, g->type, k, n, t, wg.get(), w_off, wu.get(), w_off, xh.get(), 0,
+                        gemm.encode_glu(enc, type, k, n, t, wg.get(), w_off, wu.get(), w_off, xh.get(), 0,
                                         out.get(), 0, 0.0f);
                     else
                         separate(enc, t, 0.0f, w_off);
@@ -124,6 +117,23 @@ int glu_check(const mako::mtl::Context& ctx, mako::mtl::Gemm& gemm, const mako::
         std::println("{:28} t={:3}: gate, up and swiglu {:6.1f} us, fused {:6.1f} us", gate, t, sep * 1e6, fus * 1e6);
     }
     return failures;
+}
+
+// An expert gate tensor's expert 7 with the same expert of its up tensor.
+int glu_check(const mako::mtl::Context& ctx, mako::mtl::Gemm& gemm, const mako::gguf::File& f, const std::string& gate,
+              std::mt19937& rng)
+{
+    std::string up_name = gate;
+    up_name.replace(up_name.find("ffn_gate_exps"), 13, "ffn_up_exps");
+    const mako::gguf::Tensor *g = f.tensor(gate), *u = f.tensor(up_name);
+    if (!g || !u || u->type != g->type || u->dims != g->dims) {
+        std::println("{:28} no up tensor of its type and shape: fused GEMM not checked", gate);
+        return 0;
+    }
+    const uint32_t k = uint32_t(g->dims[0]), n = uint32_t(g->dims[1]);
+    const auto tr = mako::gguf::traits(g->type);
+    const uint64_t mat = uint64_t(k) / tr.block_elems * tr.block_bytes * n;
+    return glu_check(ctx, gemm, g->type, k, n, f.data(*g).data() + 7 * mat, f.data(*u).data() + 7 * mat, gate, rng);
 }
 
 } // namespace
@@ -146,7 +156,7 @@ int main(int argc, char** argv)
     }
     std::vector<std::string> names(argv + 2, argv + argc);
     if (synthetic)
-        names = {"iq4_xs", "iq2_xs", "iq1_s", "iq1_m", "bf16", "q8_0_k192", "f32_k128"};
+        names = {"iq4_xs", "iq2_xs", "iq1_s", "iq1_m", "q3_k", "bf16", "q8_0_k192", "f32_k128"};
     else if (names.empty())
         names = {"blk.0.attn_q.weight",       "blk.0.ffn_down.weight",      "blk.0.ssm_f_a.weight",
                  "blk.0.hc_attn_fn.weight",   "blk.3.ffn_gate_inp.weight",  "blk.3.ffn_gate_exps.weight",
@@ -198,7 +208,12 @@ int main(int argc, char** argv)
             // An expert-down-sized matrix of random blocks, the block scale d small enough for half activations
             // (IQ1_M keeps d in the top nibbles of its four 16-bit scale words).
             using T = mako::gguf::Type;
-            synth.type = name == "iq4_xs" ? T::IQ4_XS : name == "iq2_xs" ? T::IQ2_XS : name == "iq1_s" ? T::IQ1_S : T::IQ1_M;
+            synth.type = name == "iq4_xs" ? T::IQ4_XS
+                         : name == "iq2_xs" ? T::IQ2_XS
+                         : name == "iq1_s"  ? T::IQ1_S
+                         : name == "q3_k"   ? T::Q3_K
+                                            : T::IQ1_M;
+            const uint32_t d_off = synth.type == T::Q3_K ? 108 : 0; // Q3_K keeps d after its quants and scales
             synth.dims = {2048, 4096};
             const uint32_t bb = uint32_t(mako::gguf::traits(synth.type).block_bytes);
             const uint64_t blocks = 2048 / 256 * 4096;
@@ -209,7 +224,7 @@ int main(int argc, char** argv)
             for (uint64_t i = 0; i < blocks; ++i) {
                 const __fp16 d = __fp16(0.001f * (1 + i % 7));
                 if (synth.type != T::IQ1_M) {
-                    std::memcpy(fake.data() + i * bb, &d, 2);
+                    std::memcpy(fake.data() + i * bb + d_off, &d, 2);
                     continue;
                 }
                 uint16_t bits, sc[4];
@@ -347,6 +362,11 @@ int main(int argc, char** argv)
         }
         if (!synthetic && name.find("ffn_gate_exps") != std::string::npos)
             failures += glu_check(ctx, gemm, *f, name, rng);
+        if (synthetic && name == "q3_k") { // the matrix as gate, its bytes rotated by a block as up
+            std::vector<std::byte> up(data.size());
+            std::rotate_copy(data.begin(), data.begin() + 110, data.end(), up.begin());
+            failures += glu_check(ctx, gemm, t->type, k, n, data.data(), up.data(), name, rng);
+        }
     }
     return failures ? 1 : 0;
 }
