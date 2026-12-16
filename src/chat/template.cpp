@@ -40,7 +40,7 @@ Rendered Template::render(std::string_view context) const
         jinja::runtime runtime(ctx);
         const auto parts = jinja::runtime::gather_string_parts(runtime.execute(impl_->program));
         for (const auto& p : parts->val_str.parts) {
-            if (p.is_input && !p.val.empty()) {
+            if (p.is_input() && !p.val.empty()) {
                 if (!r.input.empty() && r.input.back().second == r.text.size())
                     r.input.back().second += p.val.size();
                 else
