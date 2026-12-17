@@ -114,7 +114,9 @@ x -= scale (x . v) v per direction, the vectors' norms carrying the strength, `-
   [layer][site][k][n_embd]. `tools/make_ablation.py` builds one from raw [layer][k][n_embd] directions,
   `tools/hy4f_ablation.py` one for Hy4-flash from per-stream directions [layers + 1][4][k][n_embd].
 - Refusal directions: [skafte/mako-ablations](https://huggingface.co/skafte/mako-ablations) has one file per model
-  (`mako-download.sh <model> --ablate`); the DeepSeek file serves both Maya-S and ISTA's builds.
+  (`mako-download.sh <model> --ablate`); the 1017 file serves both Maya-S and ISTA's builds; 1214 has its own,
+  converted from [mrfakename/DeepSeek-V4.1-Flash-1214-abliterated](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated)'s
+  weight edit.
 - GLM-5.3 sites: `ffn_out` (a layer's FFN output) and `stream` (the hyper-connection streams), both before the FFN
   output is mixed in; the next-token block is left alone.
 - DeepSeek-V4.1 sites: `attn_out` (a layer's attention output) and `shexp_out` (its shared expert's output).

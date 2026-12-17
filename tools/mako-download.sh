@@ -17,6 +17,7 @@ models:
   ds            DeepSeek-V4.1-Flash-1017, Maya-S IQ2_XXS with its Engram tables (339 GB)
   ds-ista-xs    DeepSeek-V4.1-Flash-1017, ISTA GSQ-RCO IQ2_XS and the IQ4_NL Engram file (266 GB)
   ds-ista-xxs   DeepSeek-V4.1-Flash-1017, ISTA GSQ-RCO IQ2_XXS and the IQ4_NL Engram file (249 GB)
+  ds-1214-xs    DeepSeek-V4.1-Flash-1214, AtomicChat GSQ-RCO IQ2_XS and its IQ4_NL Engram file (292 GB)
   hy4f          Hy4-flash, Maya-M IQ3_XXS with its n-gram table (132 GB)
 
   --vision      the vision projector (0.8-1.2 GB; mako_serve --mmproj)
@@ -37,7 +38,8 @@ repo_glm=peasantsmith/GLM-5.3-Flash-Maya-GGUF@f16ee4ba50d8fd2bb726ea1862ca6ca14b
 repo_ds=peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF@d1fc01009f21e26157acb6858c315d0365483b72
 repo_unsloth=unsloth/GLM-5.3-Flash-GGUF@a38483c8cd5df544f53d70fb281afe97369d5ab6
 repo_ista=ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF@a419d74cd28d5b9f8c5e2b9077d11a609c17bc32
-repo_abl=skafte/mako-ablations@b82d14ccd2c868ae93f37bd9ea6d3dc1886a4fe2
+repo_ac=AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF@b2a70d8f89091a067b597504f0c937904c83813a
+repo_abl=skafte/mako-ablations@9c1db7a48d7809efecae6d48f21766398a765541
 repo_hy4f=peasantsmith/Hy4-Flash-Maya-GGUF@61b46da72d98a5227bfb5fd41505d4ca337af1d3
 repo_tencent=tencent/Hy4-flash@b2498eba6a1a3f9bbcab4190bc1313a3c7010c2f
 
@@ -58,6 +60,7 @@ dspark ds dspark/dspark.bin 7967616768 42df65159f980a9189d80597e42b30012c7b10e0d
 dspark ds dspark/dspark.json 96965 639c3144bca8cfe4db59057047dca40411f0cc732796e2a9321feb98fee2295f
 glm-abl abl glm-5.3-flash/refusal-3dir.abl 4423736 d75f26455b9dd26a99eb604ad21b233485da6f181ae922c47f417208bbde33c5
 ds-abl abl deepseek-v4.1-flash-1017/refusal.abl 3276856 b8c10979b684ea4c84c3146d69bef5313cd84a21e6391f2e1b97a9fabe094994
+ds1214-abl abl deepseek-v4.1-flash-1214/refusal.abl 3276856 12b4c18c91e9d924ec4c197525a3a7e48b31246256b11a478135aa7b8042b7fd
 hy4f-abl abl hy4-flash/refusal.abl 8257688 72cc9b29c9081fb230c173aac2cfef812f612d3d7839dafc4411efb27483a12f
 ds-vision ista mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf 972208096 0fdc4b7693f287e9665940cf42bd39c546ffe4f0def89c569d7d0e45d60d2df1
 ista-xs ista DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00006.gguf 5780704 0182a2a1f42d319a0dbc6e34aa82a063880c069fe3aafbbea86018f386e64e5f
@@ -71,6 +74,14 @@ ista-xxs ista DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00003-of-00006.gguf 39736
 ista-xxs ista DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00004-of-00006.gguf 39036908384 9eb9b4de1968f150dfc207eb31c27be9cd9b5666a9a6246bde8a22b184b4bee0
 ista-xxs ista DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00005-of-00006.gguf 19923784832 7e35f6b4e6fc46f6c4b152b593d84d683c5ece695ae6ad734f556198c041bec1
 ista-engram ista DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf 110595290816 3dac4c54893ad7aa89103c0028500eadc78e74112cef3a2930a97e67dc9fb4f3
+ac-xs ac IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00001-of-00007.gguf 5779232 5ef51ba8a14107cb4d9f331f2cc2aa6135c35804747b59e8c71d39bf2e4182fa
+ac-xs ac IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00002-of-00007.gguf 455086304 88b0e2a33ccf45dc836aeeba101f00b66af255c675dcece7e72c59fad96d0c84
+ac-xs ac IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00003-of-00007.gguf 110595290592 b3540b5769fe93263ecaad4d231cfc66cc68bc777b9f333193ba228578530b93
+ac-xs ac IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00004-of-00007.gguf 48206071360 0748bdc91ad7b6f1682f310576c588240c64092481d30266bfb9477ae97bc336
+ac-xs ac IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00005-of-00007.gguf 48308041888 adf70c61c3e41cbb74faab159f796ba5b3d4d86adca45f4c75db8427cd59b7a4
+ac-xs ac IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00006-of-00007.gguf 47699866560 827e3f0aeb9d9bfeaad5920a711c233ca7e1cf5771900fc5bfd91b2df8277e9d
+ac-xs ac IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00007-of-00007.gguf 36896523616 2e6b88991ec7d2a73e2b91520ecf08cc64d1d62ed2b3d599b43a80c132bb5b7d
+ds1214-vision ac mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf 972208064 f64f55130b490ef480df81e86a6cfcdc03e644e0213168428633bc1cca7d1437
 hy4f-m hy4f Maya-M/Hy4-Flash-Maya-M-IQ3_XXS-00001-of-00002.gguf 68391812128 9ef12ab340a06b631069f99b9faccc9e99b686cf9d98b74bb872c4923e4732af
 hy4f-m hy4f Maya-M/Hy4-Flash-Maya-M-IQ3_XXS-00002-of-00002.gguf 63360616160 5819578b52eb1cda0945a716e0575331406d976b6eebc74db8544b3d478ad244
 hy4f-vision hy4f Maya-M/mmproj-Hy4-Flash-Maya-M.gguf 784524096 09fdf3964ecb185340fa2d4426f1fcc51e3286d687d468d4b4d5988ab358769f
@@ -103,6 +114,7 @@ glm) groups=glm vgroup=glm-vision agroup=glm-abl link= ;;
 ds) groups=ds vgroup=ds-vision agroup=ds-abl link= ;;
 ds-ista-xs) groups="ista-xs ista-engram" vgroup=ds-vision agroup=ds-abl link=DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS ;;
 ds-ista-xxs) groups="ista-xxs ista-engram" vgroup=ds-vision agroup=ds-abl link=DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS ;;
+ds-1214-xs) groups=ac-xs vgroup=ds1214-vision agroup=ds1214-abl link= ;;
 hy4f)
     groups=hy4f-m vgroup=hy4f-vision agroup=hy4f-abl link=
     if [ $dspark = 1 ]; then
@@ -122,6 +134,7 @@ if [ $dspark = 1 ]; then
     case $model in
     glm) echo "--dspark: GLM-5.3 has no DSpark drafter (it drafts with its own MTP layer)" >&2; exit 2 ;;
     ds-ista-*) echo "note: the DSpark drafter has not been tried with the ISTA builds" >&2 ;;
+    ds-1214-*) echo "--dspark: 1214's drafter is published only as a GGUF, which mako does not read" >&2; exit 2 ;;
     esac
     groups="$groups dspark"
 fi

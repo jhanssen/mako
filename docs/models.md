@@ -8,6 +8,7 @@
 | `ds` | DeepSeek-V4.1-Flash-1017, Maya-S IQ2_XXS with its Engram tables | 339 GB | ~25 tokens/s decode (~19 at 16-32K tokens of context), ~500-800 tokens/s prefill |
 | `ds-ista-xs` | DeepSeek-V4.1-Flash-1017, ISTA GSQ-RCO IQ2_XS | 266 GB | ~34 tokens/s decode with `--miss-penalty 0.1`, the same perplexity as Maya-S on our prose and code texts |
 | `ds-ista-xxs` | DeepSeek-V4.1-Flash-1017, ISTA GSQ-RCO IQ2_XXS | 249 GB | ~33 tokens/s decode without the penalty (IQ2_XS: ~31), perplexity 3-5% higher than Maya-S; with the penalty unmeasured |
+| `ds-1214-xs` | DeepSeek-V4.1-Flash-1214, AtomicChat GSQ-RCO IQ2_XS with its IQ4_NL Engram file | 292 GB | not measured |
 | `hy4f` | Hy4-flash, Maya-M IQ3_XXS with its n-gram table | 132 GB (the 63 GB table is read from the SSD a row at a time) | ~41 tokens/s decode at short context, every expert resident; ~830 tokens/s prefill (2210 and 4096 tokens); images with `--vision`; DFly2 drafting with `--dfly2` (code ~1.3-1.4x, prose about even) |
 
 Measurements and how they were taken: [performance.md](performance.md). The fastest setup measured:
@@ -21,7 +22,7 @@ Measurements and how they were taken: [performance.md](performance.md). The fast
 ## Download
 
 ```sh
-tools/mako-download.sh glm|ds|ds-ista-xs|ds-ista-xxs|hy4f [--vision] [--dspark] [--dfly2] [--ablate] [--dir DIR] [--dry-run]
+tools/mako-download.sh glm|ds|ds-ista-xs|ds-ista-xxs|ds-1214-xs|hy4f [--vision] [--dspark] [--dfly2] [--ablate] [--dir DIR] [--dry-run]
 ```
 
 `bin/mako-download` in the release archive. It downloads at the repository revisions mako was tested with, using the
@@ -30,7 +31,8 @@ each file's SHA-256 and prints the commands (and a preset) to run the model. Fil
 says otherwise; `--dry-run` lists them and the space needed.
 
 - `--vision`: the vision projector (1.0-1.2 GB; `mako_serve --mmproj FILE`, [vision.md](vision.md))
-- `--dspark`: DeepSeek's drafter for speculative decoding (8 GB; `mako_serve --dspark DIR`)
+- `--dspark`: DeepSeek's drafter for speculative decoding (8 GB; `mako_serve --dspark DIR`); 1017 only, 1214's is
+  published only as a GGUF
 - `--dfly2`: Hy4-flash's drafter, Tencent's DFly2 (1.7 GB; `mako_serve --dfly2 FILE`)
 - `--ablate`: refusal ablation directions ([options.md](options.md#ablation))
 
@@ -47,6 +49,10 @@ says otherwise; `--dry-run` lists them and the space needed.
   in one folder, with a link to the Engram file as the build's sixth shard:
   `ln -s DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00006-of-00006.gguf`. The
   four-shard files published before October 27, 2026 load too. The `dspark/` drafter has not been tried with them.
+- **DeepSeek-V4.1-Flash-1214**: the seven `IQ2_XS/` files from
+  [AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
+  (the third is the Engram file), and `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` from the same repository for
+  vision.
 - **Hy4-flash**: `Maya-M/` (its two `.gguf` shards) from
   [peasantsmith/Hy4-Flash-Maya-GGUF](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF). The other Maya sizes
   carry the same tensors and should load; only Maya-M has been run. Maya-L's experts (IQ4_XS, 81.8 GB) need about 89 GB
