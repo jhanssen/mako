@@ -1,4 +1,5 @@
 #include "dsv41/engine.hpp"
+#include "dsv41/dspark_files.hpp"
 
 #include "gguf/read_pool.hpp"
 #include "quant/dequant.hpp"
@@ -20,6 +21,8 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <set>
+#include <span>
 #include <tuple>
 
 namespace mako::dsv41 {
@@ -1276,59 +1279,37 @@ void Engine::load_importance(const std::string& path)
     map("output.weight", "imx_out", int(cfg_.n_layer));
 }
 
-// dspark.json: [name, dtype, offset, bytes, shape (outermost first)] per tensor of dspark.bin.
-struct DsparkIndex {
-    std::vector<std::tuple<std::string, std::string, uint64_t, uint64_t, std::vector<uint64_t>>> tensors;
-};
-
-void Engine::load_drafter(const std::string& dir)
+void Engine::load_drafter(const std::string& path)
 {
     namespace fs = std::filesystem;
-    const fs::path index = fs::path(dir) / "dspark.json", bin = fs::path(dir) / "dspark.bin";
-    std::string text;
-    {
-        std::ifstream in(index, std::ios::binary);
-        if (!in)
-            throw std::runtime_error(std::format("cannot open {}", index.string()));
-        text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
-    DsparkIndex idx;
-    if (auto ec = glz::read<glz::opts{.error_on_unknown_keys = false}>(idx, text))
-        throw std::runtime_error(std::format("{}: {}", index.string(), glz::format_error(ec, text)));
-    struct Entry {
-        gguf::Type type;
-        uint64_t off, bytes;
-        std::vector<uint64_t> dims; // innermost first
-    };
-    std::map<std::string, Entry> t;
-    for (const auto& [name, dtype, off, bytes, shape] : idx.tensors) {
-        gguf::Type type;
-        if (dtype == "F32")
-            type = gguf::Type::F32;
-        else if (dtype == "BF16")
-            type = gguf::Type::BF16;
-        else if (dtype == "Q8_0")
-            type = gguf::Type::Q8_0;
-        else if (dtype == "MXFP4")
-            type = gguf::Type::MXFP4;
-        else
-            throw std::runtime_error(std::format("{}: {} has type {}", index.string(), name, dtype));
-        t[name] = {type, off, bytes, {shape.rbegin(), shape.rend()}};
-    }
+    const bool from_gguf = fs::is_regular_file(path);
+    const std::string what = from_gguf ? path : (fs::path(path) / "dspark.json").string();
+    const std::string data = from_gguf ? path : (fs::path(path) / "dspark.bin").string();
+    const DrafterTensors t =
+        from_gguf ? read_dspark_gguf(path, {Drafter::kBlocks, Drafter::kRows, Drafter::kExperts, Drafter::kUsed,
+                                            cfg_.n_embd, cfg_.sliding_window, Drafter::kNoise, Drafter::kTargets})
+                  : read_dspark_index(what);
     auto d = std::make_unique<Drafter>();
-    d->fd = ::open(bin.c_str(), O_RDONLY);
+    d->fd = ::open(data.c_str(), O_RDONLY);
     if (d->fd < 0)
-        throw std::runtime_error(std::format("cannot open {}", bin.string()));
-    gguf::track_file(d->fd, bin.string());
-    auto entry = [&](const std::string& name) -> const Entry& {
+        throw std::runtime_error(std::format("cannot open {}", data));
+    gguf::track_file(d->fd, data);
+    auto entry = [&](const std::string& name) -> const DrafterEntry& {
         const auto it = t.find(name);
         if (it == t.end())
-            throw std::runtime_error(std::format("{}: no tensor {}", index.string(), name));
+            throw std::runtime_error(std::format("{}: no tensor {}", what, name));
         return it->second;
     };
     auto get = [&](const std::string& name) {
-        const Entry& e = entry(name);
-        return upload_raw(d->fd, e.off, e.bytes, e.type, e.dims, name);
+        const DrafterEntry& e = entry(name);
+        if (!e.to_q8)
+            return upload_raw(d->fd, e.off, e.bytes, e.type, e.dims, name);
+        const uint64_t n = e.bytes / 2;
+        std::vector<uint16_t> raw(n);
+        gguf::read_exact(d->fd, raw.data(), e.bytes, e.off);
+        DevTensor q = reserve(n / 32 * 34, gguf::Type::Q8_0, e.dims);
+        bf16_to_q8_0(raw.data(), static_cast<std::byte*>(q.buf->contents()) + q.off, n);
+        return q;
     };
     for (uint32_t b = 0; b < Drafter::kBlocks; ++b) {
         Layer& L = d->blocks[b];
@@ -1358,17 +1339,17 @@ void Engine::load_drafter(const std::string& dir)
         L.moe.clamp_exp = cfg_.swiglu_clamp_exp[0];
         L.moe.clamp_sh = cfg_.swiglu_clamp_shexp[0];
         if (L.moe.router.dims[1] != Drafter::kExperts)
-            throw std::runtime_error(std::format("{}: {} experts, the drafter has {}", index.string(),
+            throw std::runtime_error(std::format("{}: {} experts, the drafter has {}", what,
                                                  L.moe.router.dims[1], Drafter::kExperts));
         const char* parts[3] = {"w1", "w3", "w2"}; // gate, up, down
         for (int q = 0; q < 3; ++q) {
-            const Entry& e0 = entry(std::format("{}ffn.experts.0.{}.weight", p, parts[q]));
+            const DrafterEntry& e0 = entry(std::format("{}ffn.experts.0.{}.weight", p, parts[q]));
             d->part_bytes[q] = e0.bytes;
             DevTensor ex = reserve(e0.bytes * Drafter::kExperts, e0.type, {e0.dims[0], e0.dims[1], Drafter::kExperts});
             for (uint32_t e = 0; e < Drafter::kExperts; ++e) {
-                const Entry& ee = entry(std::format("{}ffn.experts.{}.{}.weight", p, e, parts[q]));
+                const DrafterEntry& ee = entry(std::format("{}ffn.experts.{}.{}.weight", p, e, parts[q]));
                 if (ee.bytes != e0.bytes || ee.type != e0.type)
-                    throw std::runtime_error(std::format("{}: experts of {} differ in size", index.string(), p));
+                    throw std::runtime_error(std::format("{}: experts of {} differ in size", what, p));
                 gguf::read_exact(d->fd, static_cast<char*>(ex.buf->contents()) + ex.off + uint64_t(e) * e0.bytes,
                                  e0.bytes, ee.off);
             }
@@ -1386,7 +1367,7 @@ void Engine::load_drafter(const std::string& dir)
     d->conf_w = get("mtp.2.confidence_head.proj.weight");
     if (d->main_proj.dims[0] != 3 * uint64_t(cfg_.n_embd) || d->markov_embed.dims[0] != Drafter::kRank ||
         d->markov_embed.dims[1] != cfg_.n_vocab)
-        throw std::runtime_error(index.string() + ": not this model's drafter");
+        throw std::runtime_error(what + ": not this model's drafter");
     drafter_ = std::move(d);
 }
 

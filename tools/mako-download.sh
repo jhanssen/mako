@@ -21,7 +21,7 @@ models:
   hy4f          Hy4-flash, Maya-M IQ3_XXS with its n-gram table (132 GB)
 
   --vision      the vision projector (0.8-1.2 GB; mako_serve --mmproj)
-  --dspark      DeepSeek's DSpark drafter (8 GB, in DIR/dspark; mako_serve --dspark)
+  --dspark      DeepSeek's DSpark drafter (8-8.5 GB; mako_serve --dspark)
   --dfly2       Hy4-flash's DFly2 drafter (1.7 GB, Tencent's last shard; mako_serve --dfly2)
   --ablate      the model's refusal ablation file (3-4 MB; mako_serve --ablate)
   --dir DIR     where to put the files (default ~/models/<model>)
@@ -81,6 +81,7 @@ ac-xs ac IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00004-of-00007.gguf 4820
 ac-xs ac IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00005-of-00007.gguf 48308041888 adf70c61c3e41cbb74faab159f796ba5b3d4d86adca45f4c75db8427cd59b7a4
 ac-xs ac IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00006-of-00007.gguf 47699866560 827e3f0aeb9d9bfeaad5920a711c233ca7e1cf5771900fc5bfd91b2df8277e9d
 ac-xs ac IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00007-of-00007.gguf 36896523616 2e6b88991ec7d2a73e2b91520ecf08cc64d1d62ed2b3d599b43a80c132bb5b7d
+ds1214-dspark ac DeepSeek-V4.1-Flash-1214-DSpark.gguf 8506279680 d469e2c3f121d89beeb6967e9c4e487372a7d96654bcb6c5c3e7304d2322cb6c
 ds1214-vision ac mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf 972208064 f64f55130b490ef480df81e86a6cfcdc03e644e0213168428633bc1cca7d1437
 hy4f-m hy4f Maya-M/Hy4-Flash-Maya-M-IQ3_XXS-00001-of-00002.gguf 68391812128 9ef12ab340a06b631069f99b9faccc9e99b686cf9d98b74bb872c4923e4732af
 hy4f-m hy4f Maya-M/Hy4-Flash-Maya-M-IQ3_XXS-00002-of-00002.gguf 63360616160 5819578b52eb1cda0945a716e0575331406d976b6eebc74db8544b3d478ad244
@@ -134,9 +135,11 @@ if [ $dspark = 1 ]; then
     case $model in
     glm) echo "--dspark: GLM-5.3 has no DSpark drafter (it drafts with its own MTP layer)" >&2; exit 2 ;;
     ds-ista-*) echo "note: the DSpark drafter has not been tried with the ISTA builds" >&2 ;;
-    ds-1214-*) echo "--dspark: 1214's drafter is published only as a GGUF, which mako does not read" >&2; exit 2 ;;
     esac
-    groups="$groups dspark"
+    case $model in
+    ds-1214-*) groups="$groups ds1214-dspark" ;;
+    *) groups="$groups dspark" ;;
+    esac
 fi
 dir=${dir:-$HOME/models/$model}
 
@@ -276,7 +279,12 @@ opt() { # name value
     esac
 }
 [ $vision = 1 ] && opt --mmproj "$(dest_of "$(echo "$files" | awk '/mmproj/ { print $2 }')")"
-[ $dspark = 1 ] && opt --dspark "$dir/dspark"
+if [ $dspark = 1 ]; then
+    case $model in
+    ds-1214-*) opt --dspark "$(dest_of DeepSeek-V4.1-Flash-1214-DSpark.gguf)" ;;
+    *) opt --dspark "$dir/dspark" ;;
+    esac
+fi
 [ $dfly2 = 1 ] && opt --dfly2 "$(dest_of model-00148-of-00148.safetensors)"
 [ $ablate = 1 ] && opt --ablate "$(dest_of "$(echo "$files" | awk '/\.abl / { print $2 }')")"
 case $model in ds-ista-*) opt --miss-penalty 0.1 ;; esac

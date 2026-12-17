@@ -3,7 +3,7 @@
 //
 //   ds_run <model-00001.gguf> <engram.gguf> --ids I,J,... [--ref logits.f32] [--logits-out FILE] [--arena-gb N]
 //          [--stage-gb N] [--max-ctx N] [--ablate FILE] [--indexer-top-k N] [--prefill 1] [--chunk N] [--group N] [--telemetry layers|parts|kernels] [--profile F]
-//          [--save-profile F|default] [--split S --width W] [--dspark DIR [--gen N] [--no-spec] [--max-drafts N]
+//          [--save-profile F|default] [--split S --width W] [--dspark DIR|FILE [--gen N] [--no-spec] [--max-drafts N]
 //          [--draft-conf F]] [--dense-quant q4_k|q5_k|q6_k] [--miss-penalty F] [--prefetch K] [--prefill-skip 0|1] [-n N]
 // --tail N: the ids but the last N through prefill(), then the last N timed through prefill() and, from the same
 // checkpoint, as decode steps of up to 8 tokens; the misses and expert reads of each. --tail-decode N: after the first
@@ -91,7 +91,7 @@ int main(int argc, char** argv)
                   opts.page_cache)
             .option("--lookup-draft", "N", "--gen: draft from repeats of the context matching N tokens or more (default 4; 0: off)",
                     lookup_match)
-            .option("--dspark", "DIR", "the drafter (dspark.json and dspark.bin)", opts.dspark)
+            .option("--dspark", "DIR|FILE", "the drafter (dspark.json and dspark.bin, or a drafter GGUF)", opts.dspark)
             .option("--max-drafts", "N", "drafts a step at most", opts.max_drafts)
             .option("--draft-conf", "F", "the confidence a draft needs", opts.draft_conf)
             .option("--ref", "FILE", "compare the logits against a reference", ref)

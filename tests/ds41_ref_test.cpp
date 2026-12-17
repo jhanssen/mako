@@ -7,14 +7,14 @@
 //   long_noskip  the same prefill with every row through every layer
 //   penalty  the miss penalty at 0.1: KL bounded and fewer misses than without (over the first 300 steps)
 //   q6k      dense weights re-quantized to Q6_K: KL bounded, through prefill and the first 300 steps
-//   dspark   with the drafter (a directory; skipped without one): greedy output with drafts equals it without
+//   dspark   with the drafter (a directory or GGUF; skipped without one): greedy output with drafts equals it without
 //   lookup   drafts from repeats of the context (a prompt that repeats its start, so the model goes on repeating):
 //            greedy output equals it without, most drafts come from the context and are kept
 //   pool     two conversations on two threads taking turns on one engine at every step (with the drafter when
 //            given): each request's tokens and logits as with its conversation alone, bit for bit
 // and `import <logits.f32> <out.bin> [positions]` (rows of n_vocab floats, the last `positions` of them) to write the
 // data from a full reference dump.
-//   ds41_ref_test <model-00001.gguf> <engram.gguf> <mode> [dspark dir]
+//   ds41_ref_test <model-00001.gguf> <engram.gguf> <mode> [dspark dir or gguf]
 #include "dsv41/config.hpp"
 #include "dsv41/engram.hpp"
 #include "dsv41/engine.hpp"
@@ -174,7 +174,7 @@ int main(int argc, char** argv)
         return import_ref(argv[2], argv[3], 129280, argc > 4 ? uint32_t(std::stoul(argv[4])) : 0);
     if (argc < 4) {
         std::println(stderr,
-                     "usage: ds41_ref_test <model-00001.gguf> <engram.gguf> short|long|penalty|q6k|dspark|lookup|pool [dspark dir]");
+                     "usage: ds41_ref_test <model-00001.gguf> <engram.gguf> short|long|penalty|q6k|dspark|lookup|pool [dspark dir or gguf]");
         return 2;
     }
     const std::string mode = argv[3];
@@ -184,8 +184,10 @@ int main(int argc, char** argv)
         return 77;
     }
     const std::string dspark = argc > 4 ? argv[4] : "";
-    if (mode == "dspark" && (dspark.empty() || !fs::exists(fs::path(dspark) / "dspark.json"))) {
-        std::println("no drafter directory: skipped");
+    const bool have_dspark =
+        !dspark.empty() && (fs::is_regular_file(dspark) || fs::exists(fs::path(dspark) / "dspark.json"));
+    if (mode == "dspark" && !have_dspark) {
+        std::println("no drafter: skipped");
         return 77;
     }
     auto m = mako::gguf::ModelFiles::open(argv[1]);
@@ -205,7 +207,7 @@ int main(int argc, char** argv)
     opts.prefill_exact_tail = long_prompt ? 1024 : 4096; // the checked positions (all of a short prompt)
     if (mode == "q6k")
         opts.dense_quant = mako::gguf::Type::Q6_K;
-    if (mode == "dspark" || (mode == "pool" && !dspark.empty() && fs::exists(fs::path(dspark) / "dspark.json")))
+    if (mode == "dspark" || (mode == "pool" && have_dspark))
         opts.dspark = dspark;
     mako::dsv41::Engine engine(*m, *cfg, opts, ctx);
     const size_t V = cfg->n_vocab;

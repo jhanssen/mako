@@ -31,8 +31,7 @@ each file's SHA-256 and prints the commands (and a preset) to run the model. Fil
 says otherwise; `--dry-run` lists them and the space needed.
 
 - `--vision`: the vision projector (1.0-1.2 GB; `mako_serve --mmproj FILE`, [vision.md](vision.md))
-- `--dspark`: DeepSeek's drafter for speculative decoding (8 GB; `mako_serve --dspark DIR`); 1017 only, 1214's is
-  published only as a GGUF
+- `--dspark`: DeepSeek's drafter for speculative decoding (8-8.5 GB; `mako_serve --dspark DIR|FILE`)
 - `--dfly2`: Hy4-flash's drafter, Tencent's DFly2 (1.7 GB; `mako_serve --dfly2 FILE`)
 - `--ablate`: refusal ablation directions ([options.md](options.md#ablation))
 
@@ -51,8 +50,8 @@ says otherwise; `--dry-run` lists them and the space needed.
   four-shard files published before October 27, 2026 load too. The `dspark/` drafter has not been tried with them.
 - **DeepSeek-V4.1-Flash-1214**: the seven `IQ2_XS/` files from
   [AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
-  (the third is the Engram file), and `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` from the same repository for
-  vision.
+  (the third is the Engram file), and from the same repository `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` for vision
+  and `DeepSeek-V4.1-Flash-1214-DSpark.gguf`, the drafter (`--dspark FILE`).
 - **Hy4-flash**: `Maya-M/` (its two `.gguf` shards) from
   [peasantsmith/Hy4-Flash-Maya-GGUF](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF). The other Maya sizes
   carry the same tensors and should load; only Maya-M has been run. Maya-L's experts (IQ4_XS, 81.8 GB) need about 89 GB

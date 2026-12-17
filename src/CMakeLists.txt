@@ -23,7 +23,7 @@ add_library(mako_server STATIC server/anthropic.cpp server/models.cpp server/ope
 target_link_libraries(mako_server PUBLIC mako_glm mako_text mako_stream mako_chat mako_vision mako_http mako_memory
                       mako_log PRIVATE glaze_headers httplib_headers)
 
-add_library(mako_dsv41 STATIC dsv41/config.cpp dsv41/engine.cpp dsv41/engram.cpp)
+add_library(mako_dsv41 STATIC dsv41/config.cpp dsv41/dspark_files.cpp dsv41/engine.cpp dsv41/engram.cpp)
 target_include_directories(mako_dsv41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mako_dsv41 PUBLIC mako_core mako_mtl mako_gguf PRIVATE glaze_headers)
 

@@ -1,7 +1,7 @@
 // OpenAI- and Anthropic-compatible HTTP server for a model (GLM-5.3 or DeepSeek-V4.1).
 //   mako_serve <model.gguf> [--host H] [--port N] [--ctx N] [--model-id NAME] [--arena-gb N] [--stage-gb N] [--no-spec]
 //              [--ablate FILE] [--ablate-scale S] [--max-waiting N] [--learn] [--dump-requests DIR] [--engram FILE]
-//              [--dspark DIR] [--dfly2 FILE] [--miss-penalty F] [--dense-quant q4_k|q5_k|q6_k] [--prefetch K]
+//              [--dspark DIR|FILE] [--dfly2 FILE] [--miss-penalty F] [--dense-quant q4_k|q5_k|q6_k] [--prefetch K]
 //              [--prefetch-ahead D] [--imatrix FILE] [--prefill-skip 0|1] [--api-key KEY | --api-key-file FILE]
 //              [--reasoning-effort E] [--reasoning-budget N] [--mmproj FILE] [--image-max-tokens N]
 //              [--park-gb N] [--conversations N] [--slice-ms N] [--loop-guard N] [--no-spin-wait] [--no-keepalive] [--no-page-cache]
@@ -15,7 +15,8 @@
 // DeepSeek-V4.1 attn_out and shexp_out, Hy4-flash stream0..3 and head0..3); --ablate-scale multiplies their strength. --engram: the GGUF with
 // DeepSeek-V4.1's Engram tables (default: the model's own shards). --stage-gb limits the ring that prompts'
 // missing experts are read ahead into (0: off; default: two layers' worth, at most 3 GB). --dspark:
-// DeepSeek-V4.1's drafter (dspark.json and dspark.bin) for speculative decoding; its 8 GB come out of the expert
+// DeepSeek-V4.1's drafter (a directory with dspark.json and dspark.bin, or a drafter GGUF, its BF16 matrices made
+// Q8_0 at load) for speculative decoding; its 8 GB come out of the expert
 // cache (measured: +13% on code, -3% on prose). --dfly2: Hy4-flash's DFly2 drafter (Tencent's last safetensors
 // shard, 1.7 GB, held as 0.9 GB of Q8_0). DeepSeek-V4.1 trade-offs (accuracy for speed, docs/performance.md):
 // --miss-penalty lowers the routing score of experts not in memory (fewer SSD reads; output then depends on what is
@@ -135,7 +136,7 @@ int main(int argc, char** argv)
             .flag("--keepalive", "while idle, a small GPU kernel a second keeps the weights mapped (default on)", keepalive)
             .option("--lookup-draft", "N", "draft from repeats of the context matching N tokens or more (default 4; 0: off)",
                     so.lookup_match)
-            .option("--dspark", "DIR", "DeepSeek-V4.1's drafter (dspark.json and dspark.bin)", dspark)
+            .option("--dspark", "DIR|FILE", "DeepSeek-V4.1's drafter (dspark.json and dspark.bin, or a drafter GGUF)", dspark)
             .option("--dfly2", "FILE", "Hy4-flash's drafter (Tencent's model-00148-of-00148.safetensors)", dfly2)
             .option("--engram", "FILE", "DeepSeek-V4.1: the Engram tables of another GGUF (default: the model's own)",
                     engram)

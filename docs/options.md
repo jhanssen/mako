@@ -84,8 +84,9 @@ Measured in `performance.md`.
   on `mako_run`): one draft a step, about 14% faster on an M5 Max at ~67% of drafts accepted. Greedy output equals
   plain decoding except where a near-tied routing choice flips; sampled output keeps its distribution (rejection
   sampling). The block's weights load and its experts take cache slots.
-- DeepSeek-V4.1 drafts with DSpark (`--dspark DIR`, `mako_serve` and `ds_run`): up to 4 drafts a step; its 8 GB come out
-  of the expert cache, so it helps on code (+13%) more than on prose (-3%).
+- DeepSeek-V4.1 drafts with DSpark (`--dspark DIR|FILE`, `mako_serve` and `ds_run`): up to 4 drafts a step; its 8 GB
+  come out of the expert cache, so it helps on code (+13%) more than on prose (-3%). DIR holds `dspark.json` and
+  `dspark.bin`; FILE is a drafter GGUF (architecture `dflash`), its BF16 matrices made Q8_0 at load.
 - DeepSeek-V4.1 also drafts from the context itself (`--lookup-draft N`, default 4; 0: off), with or without DSpark:
   when the reply repeats an earlier stretch of the conversation (a file written back with edits, quoted tool output),
   the tokens that followed it are the drafts, 3 to 7 a step by the length of the match (at least N tokens). Each
